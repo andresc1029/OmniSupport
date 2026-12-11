@@ -5,13 +5,17 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -37,14 +41,188 @@ public class PlatformController {
                 """, jwt.getSubject());
     }
 
+    @GetMapping("/organizations/{organizationId}")
+    Map<String, Object> organization(
+            @PathVariable UUID organizationId, @AuthenticationPrincipal Jwt jwt) {
+        requireMember(organizationId, jwt.getSubject());
+        return jdbc.queryForMap("""
+                SELECT o.id, o.name, o.created_at, m.role
+                FROM organizations o
+                JOIN organization_members m ON m.organization_id = o.id
+                WHERE o.id = ? AND m.user_id = ?::uuid
+                """, organizationId, jwt.getSubject());
+    }
+
     @PostMapping("/organizations")
-    Map<String, Object> createOrganization(@AuthenticationPrincipal Jwt jwt, @RequestBody OrganizationRequest request) {
+    @Transactional
+    public Map<String, Object> createOrganization(
+            @AuthenticationPrincipal Jwt jwt, @RequestBody OrganizationRequest request) {
         String name = requiredText(request.name(), "Organization name is required.");
         UUID organizationId = jdbc.queryForObject(
                 "INSERT INTO organizations (name) VALUES (?) RETURNING id", UUID.class, name);
-        jdbc.update("INSERT INTO organization_members (organization_id, user_id) VALUES (?, ?::uuid)",
-                organizationId, jwt.getSubject());
+        jdbc.update("""
+                INSERT INTO organization_members (organization_id, user_id, role, email)
+                VALUES (?, ?::uuid, 'owner', ?)
+                """, organizationId, jwt.getSubject(), jwt.getClaimAsString("email"));
         return Map.of("id", organizationId, "name", name);
+    }
+
+    @PatchMapping("/organizations/{organizationId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void updateOrganization(
+            @PathVariable UUID organizationId,
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestBody OrganizationRequest request) {
+        requireRole(organizationId, jwt.getSubject(), Set.of("owner"));
+        String name = requiredText(request.name(), "Organization name is required.");
+        int updated = jdbc.update("UPDATE organizations SET name = ? WHERE id = ?", name, organizationId);
+        if (updated == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization not found.");
+        }
+    }
+
+    @GetMapping("/organizations/{organizationId}/members")
+    List<Map<String, Object>> organizationMembers(
+            @PathVariable UUID organizationId, @AuthenticationPrincipal Jwt jwt) {
+        requireMember(organizationId, jwt.getSubject());
+        return jdbc.queryForList("""
+                SELECT user_id, email, role, created_at
+                FROM organization_members
+                WHERE organization_id = ?
+                ORDER BY created_at
+                """, organizationId);
+    }
+
+    @PostMapping("/organizations/{organizationId}/invitations")
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional
+    public Map<String, Object> createInvitation(
+            @PathVariable UUID organizationId,
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestBody InvitationRequest request) {
+        String actorRole = requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin"));
+        String email = requiredText(request.email(), "Invitation email is required.").toLowerCase(Locale.ROOT);
+        if (!email.matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "A valid invitation email is required.");
+        }
+        String role = requiredText(request.role(), "Invitation role is required.").toLowerCase(Locale.ROOT);
+        if (!Set.of("admin", "agent", "viewer").contains(role)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported invitation role.");
+        }
+        if ("admin".equals(actorRole) && "admin".equals(role)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Admins can only invite agents or viewers.");
+        }
+        Boolean alreadyMember = jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM organization_members
+                    WHERE organization_id = ? AND lower(email) = ?
+                )
+                """, Boolean.class, organizationId, email);
+        if (Boolean.TRUE.equals(alreadyMember)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "This user is already a member.");
+        }
+
+        String token = UUID.randomUUID().toString();
+        List<Map<String, Object>> invitations = jdbc.queryForList("""
+                INSERT INTO organization_invitations
+                    (organization_id, email, role, token_hash, invited_by, expires_at)
+                VALUES (?, ?, ?, ?, ?::uuid, now() + interval '7 days')
+                ON CONFLICT (organization_id, (lower(email))) WHERE accepted_at IS NULL
+                DO UPDATE SET
+                    email = EXCLUDED.email,
+                    role = EXCLUDED.role,
+                    token_hash = EXCLUDED.token_hash,
+                    invited_by = EXCLUDED.invited_by,
+                    expires_at = EXCLUDED.expires_at,
+                    created_at = now()
+                WHERE organization_invitations.expires_at <= now()
+                RETURNING expires_at
+                """, organizationId, email, role, hashToken(token), jwt.getSubject());
+        if (invitations.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "A pending invitation already exists for this email.");
+        }
+        return Map.of("email", email, "role", role, "token", token, "expiresAt", invitations.get(0).get("expires_at"));
+    }
+
+    @PostMapping("/invitations/accept")
+    @Transactional
+    public Map<String, Object> acceptInvitation(
+            @AuthenticationPrincipal Jwt jwt, @RequestBody AcceptInvitationRequest request) {
+        String token = requiredText(request.token(), "Invitation token is required.");
+        List<Map<String, Object>> invitations = jdbc.queryForList("""
+                SELECT organization_id, email, role, accepted_at, expires_at > now() AS not_expired
+                FROM organization_invitations
+                WHERE token_hash = ?
+                FOR UPDATE
+                """, hashToken(token));
+        if (invitations.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Invitation not found.");
+        }
+        Map<String, Object> invitation = invitations.get(0);
+        if (invitation.get("accepted_at") != null || !Boolean.TRUE.equals(invitation.get("not_expired"))) {
+            throw new ResponseStatusException(HttpStatus.GONE, "Invitation has expired or was already accepted.");
+        }
+        String email = jwt.getClaimAsString("email");
+        if (email == null || !email.equalsIgnoreCase((String) invitation.get("email"))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Sign in with the email address that was invited.");
+        }
+
+        UUID organizationId = (UUID) invitation.get("organization_id");
+        jdbc.update("""
+                INSERT INTO organization_members (organization_id, user_id, role, email)
+                VALUES (?, ?::uuid, ?, ?)
+                ON CONFLICT (organization_id, user_id) DO NOTHING
+                """, organizationId, jwt.getSubject(), invitation.get("role"), email.toLowerCase(Locale.ROOT));
+        jdbc.update("UPDATE organization_invitations SET accepted_at = now() WHERE token_hash = ?",
+                hashToken(token));
+        return Map.of("organizationId", organizationId, "role", invitation.get("role"));
+    }
+
+    @PatchMapping("/organizations/{organizationId}/members/{userId}/role")
+    @Transactional
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void updateMemberRole(
+            @PathVariable UUID organizationId,
+            @PathVariable UUID userId,
+            @AuthenticationPrincipal Jwt jwt,
+            @RequestBody MemberRoleRequest request) {
+        lockOrganization(organizationId);
+        String actorRole = requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin"));
+        String newRole = requiredText(request.role(), "Member role is required.").toLowerCase(Locale.ROOT);
+        if (!Set.of("owner", "admin", "agent", "viewer").contains(newRole)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported member role.");
+        }
+        String targetRole = memberRole(organizationId, userId);
+        if ("admin".equals(actorRole)
+                && (!Set.of("agent", "viewer").contains(targetRole) || !Set.of("agent", "viewer").contains(newRole))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Admins can only manage agents and viewers.");
+        }
+        requireAnotherOwnerIfDemoting(organizationId, targetRole, newRole);
+        int updated = jdbc.update("""
+                UPDATE organization_members SET role = ?
+                WHERE organization_id = ? AND user_id = ?
+                """, newRole, organizationId, userId);
+        if (updated == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization member not found.");
+        }
+    }
+
+    @DeleteMapping("/organizations/{organizationId}/members/{userId}")
+    @Transactional
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void removeMember(
+            @PathVariable UUID organizationId,
+            @PathVariable UUID userId,
+            @AuthenticationPrincipal Jwt jwt) {
+        lockOrganization(organizationId);
+        String actorRole = requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin"));
+        String targetRole = memberRole(organizationId, userId);
+        if ("admin".equals(actorRole) && !Set.of("agent", "viewer").contains(targetRole)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Admins can only remove agents or viewers.");
+        }
+        requireAnotherOwnerIfDemoting(organizationId, targetRole, null);
+        jdbc.update("DELETE FROM organization_members WHERE organization_id = ? AND user_id = ?",
+                organizationId, userId);
     }
 
     @GetMapping("/organizations/{organizationId}/conversations")
@@ -81,7 +259,7 @@ public class PlatformController {
             @PathVariable UUID conversationId,
             @AuthenticationPrincipal Jwt jwt,
             @RequestBody ReplyRequest request) {
-        requireMember(organizationId, jwt.getSubject());
+        requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin", "agent"));
         requireConversation(organizationId, conversationId);
         String content = requiredText(request.content(), "Message content is required.");
         UUID messageId = jdbc.queryForObject("""
@@ -102,7 +280,7 @@ public class PlatformController {
             @PathVariable UUID conversationId,
             @AuthenticationPrincipal Jwt jwt,
             @RequestBody StatusRequest request) {
-        requireMember(organizationId, jwt.getSubject());
+        requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin", "agent"));
         if (!List.of("open", "pending", "closed").contains(request.status())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unsupported conversation status.");
         }
@@ -120,7 +298,7 @@ public class PlatformController {
             @PathVariable UUID organizationId,
             @AuthenticationPrincipal Jwt jwt,
             @RequestBody KnowledgeRequest request) {
-        requireMember(organizationId, jwt.getSubject());
+        requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin"));
         String title = requiredText(request.title(), "Document title is required.");
         String content = requiredText(request.content(), "Document content is required.");
         UUID documentId = jdbc.queryForObject("""
@@ -219,6 +397,58 @@ public class PlatformController {
         }
     }
 
+    private String requireRole(UUID organizationId, String userId, Set<String> allowedRoles) {
+        List<String> roles = jdbc.query("""
+                SELECT role FROM organization_members
+                WHERE organization_id = ? AND user_id = ?::uuid
+                """, (result, row) -> result.getString("role"), organizationId, userId);
+        if (roles.isEmpty() || !allowedRoles.contains(roles.get(0))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Organization access denied.");
+        }
+        return roles.get(0);
+    }
+
+    private String memberRole(UUID organizationId, UUID userId) {
+        List<String> roles = jdbc.query("""
+                SELECT role FROM organization_members
+                WHERE organization_id = ? AND user_id = ?
+                """, (result, row) -> result.getString("role"), organizationId, userId);
+        if (roles.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization member not found.");
+        }
+        return roles.get(0);
+    }
+
+    private void requireAnotherOwnerIfDemoting(UUID organizationId, String currentRole, String newRole) {
+        if (!"owner".equals(currentRole) || "owner".equals(newRole)) return;
+        Integer owners = jdbc.queryForObject("""
+                SELECT count(*) FROM organization_members
+                WHERE organization_id = ? AND role = 'owner'
+                """, Integer.class, organizationId);
+        if (owners != null && owners <= 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "The organization must have at least one owner.");
+        }
+    }
+
+    private void lockOrganization(UUID organizationId) {
+        List<UUID> organizations = jdbc.query("""
+                SELECT id FROM organizations WHERE id = ? FOR UPDATE
+                """, (result, row) -> result.getObject("id", UUID.class), organizationId);
+        if (organizations.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Organization not found.");
+        }
+    }
+
+    private static String hashToken(String token) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is unavailable.", exception);
+        }
+    }
+
     private void requireConversation(UUID organizationId, UUID conversationId) {
         Boolean exists = jdbc.queryForObject("""
                 SELECT EXISTS (
@@ -251,6 +481,9 @@ public class PlatformController {
     }
 
     public record OrganizationRequest(String name) {}
+    public record InvitationRequest(String email, String role) {}
+    public record AcceptInvitationRequest(String token) {}
+    public record MemberRoleRequest(String role) {}
     public record KnowledgeRequest(String title, String content) {}
     public record InboundRequest(UUID organizationId, String channel, String externalId, String contactName, String content) {}
     public record ReplyRequest(String content) {}
