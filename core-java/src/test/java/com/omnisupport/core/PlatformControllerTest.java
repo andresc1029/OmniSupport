@@ -126,8 +126,9 @@ class PlatformControllerTest {
         when(jdbc.<String>query(contains("SELECT role"),
                 ArgumentMatchers.<RowMapper<String>>any(), any(Object[].class)))
                 .thenReturn(List.of("agent"));
-        when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(Boolean.class),
-                any(Object[].class))).thenReturn(true);
+        when(jdbc.queryForList(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("id", UUID.randomUUID(), "organization_id", organizationId,
+                        "external_id", "15551234567", "human_takeover", false)));
         when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(UUID.class),
                 any(Object[].class))).thenReturn(messageId);
         when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
@@ -136,6 +137,192 @@ class PlatformControllerTest {
                 jwt("agent@example.com"), new PlatformController.ReplyRequest("A reply"));
 
         assertEquals(messageId, result.get("id"));
+        verify(jdbc).update(contains("dispatch_started_at IS NULL"), any(Object[].class));
+    }
+
+    @Test
+    void inboundMessageUniquenessIsScopedToOrganizationChannelAndInstance() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(UUID.class),
+                any(Object[].class))).thenReturn(conversationId);
+        when(jdbc.<UUID>query(contains("source_organization_id, source_channel, source_instance"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(messageId));
+        when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(Boolean.class),
+                any(Object[].class))).thenReturn(false);
+
+        Map<String, Object> result = controller.inbound("worker-key",
+                new PlatformController.InboundRequest(organizationId, "whatsapp", "15551234567",
+                        "Customer", "Hello", "message-123", "evolution-main"));
+
+        assertEquals(false, result.get("duplicate"));
+        verify(jdbc).query(contains("source_organization_id, source_channel, source_instance, external_message_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
+    }
+
+    @Test
+    void duplicateInboundMessageDoesNotCreateAnotherMessage() {
+        UUID conversationId = UUID.randomUUID();
+        when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(UUID.class),
+                any(Object[].class))).thenReturn(conversationId);
+        when(jdbc.<UUID>query(contains("source_organization_id, source_channel, source_instance"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of());
+        when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(Boolean.class),
+                any(Object[].class))).thenReturn(true);
+
+        Map<String, Object> result = controller.inbound("worker-key",
+                new PlatformController.InboundRequest(organizationId, "whatsapp", "15551234567",
+                        "Customer", "Hello", "message-123", "evolution-main"));
+
+        assertEquals(true, result.get("duplicate"));
+        verify(jdbc, never()).update(contains("INSERT INTO messages"), any(Object[].class));
+    }
+
+    @Test
+    void humanTakeoverPreventsSavingAiReply() {
+        UUID conversationId = UUID.randomUUID();
+        when(jdbc.queryForMap(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(Map.of("organization_id", organizationId, "external_id", "15551234567",
+                        "human_takeover", true));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class, () ->
+                controller.addAssistantReply("worker-key", conversationId,
+                        new PlatformController.ReplyRequest("AI response", "delivery-1", "main", "15551234567")));
+
+        assertEquals(HttpStatus.CONFLICT, exception.getStatusCode());
+        verify(jdbc, never()).query(contains("INSERT INTO messages"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
+    }
+
+    @Test
+    void duplicateAssistantReplyReturnsExistingOutboxStatus() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.queryForMap(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(Map.of("organization_id", organizationId, "external_id", "15551234567",
+                        "human_takeover", false));
+        when(jdbc.queryForList(contains("WHERE m.delivery_key = ?"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("message_id", messageId, "outbox_id", outboxId, "status", "pending")));
+
+        Map<String, Object> result = controller.addAssistantReply("worker-key", conversationId,
+                new PlatformController.ReplyRequest("AI response", "delivery-1", "main", "15551234567"));
+
+        assertEquals(messageId, result.get("id"));
+        assertEquals(outboxId, result.get("outboxId"));
+        assertEquals(true, result.get("duplicate"));
+        verify(jdbc, never()).query(contains("INSERT INTO messages"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
+    }
+
+    @Test
+    void outboxClaimUsesAtomicLeaseAndExhaustsRetryLimit() {
+        UUID outboxId = UUID.randomUUID();
+        UUID leaseToken = UUID.randomUUID();
+        when(jdbc.queryForList(contains("WITH candidate"), any(Object[].class)))
+                .thenReturn(List.of(Map.of(
+                        "id", outboxId,
+                        "destination_instance", "main",
+                        "destination_number", "15551234567",
+                        "payload_text", "Reply",
+                        "lease_token", leaseToken)));
+
+        Map<String, Object> result = controller.claimOutbox("worker-key");
+
+        assertEquals(true, result.get("claimed"));
+        assertEquals(outboxId, result.get("id"));
+        verify(jdbc).update(contains("attempts >= 5"));
+        verify(jdbc).queryForList(contains("FOR UPDATE OF c SKIP LOCKED"), any(Object[].class));
+        verify(jdbc).queryForList(contains("c.human_takeover = FALSE"), any(Object[].class));
+        verify(jdbc).queryForList(contains("o.status = 'sending' AND o.lease_until <= now()"), any(Object[].class));
+    }
+
+    @Test
+    void beginDispatchAuthorizesAndPersistsOnlyAnActiveLease() {
+        UUID conversationId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        Map<String, Object> delivery = new HashMap<>();
+        delivery.put("status", "sending");
+        delivery.put("lease_active", true);
+        delivery.put("dispatch_started_at", null);
+        stubDispatchLookup(conversationId, false, delivery);
+        when(jdbc.update(contains("SET dispatch_started_at = now()"), any(Object[].class))).thenReturn(1);
+
+        Map<String, Object> result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", null));
+
+        assertEquals(true, result.get("authorized"));
+        verify(jdbc).query(contains("FOR UPDATE"), ArgumentMatchers.<RowMapper<Boolean>>any(),
+                any(Object[].class));
+        verify(jdbc).update(contains("lease_until > now()"), any(Object[].class));
+    }
+
+    @Test
+    void beginDispatchRejectsHumanTakeoverExpiredMismatchedAndCancelledLeases() {
+        UUID conversationId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+
+        Map<String, Object> activeDelivery = new HashMap<>();
+        activeDelivery.put("status", "sending");
+        activeDelivery.put("lease_active", true);
+        activeDelivery.put("dispatch_started_at", null);
+        stubDispatchLookup(conversationId, true, activeDelivery);
+        Map<String, Object> result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", null));
+        assertEquals(false, result.get("authorized"));
+        verify(jdbc, never()).update(contains("SET dispatch_started_at = now()"), any(Object[].class));
+
+        resetDispatchMocks();
+        Map<String, Object> expiredDelivery = new HashMap<>();
+        expiredDelivery.put("status", "sending");
+        expiredDelivery.put("lease_active", false);
+        expiredDelivery.put("dispatch_started_at", null);
+        stubDispatchLookup(conversationId, false, expiredDelivery);
+        result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", null));
+        assertEquals(false, result.get("authorized"));
+
+        resetDispatchMocks();
+        when(jdbc.<UUID>query(contains("SELECT conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(conversationId));
+        when(jdbc.<Boolean>query(contains("SELECT human_takeover"),
+                ArgumentMatchers.<RowMapper<Boolean>>any(), any(Object[].class)))
+                .thenReturn(List.of(false));
+        when(jdbc.queryForList(contains("lease_until > now()"), any(Object[].class)))
+                .thenReturn(List.of());
+        result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("wrong-lease", null));
+        assertEquals(false, result.get("authorized"));
+
+        resetDispatchMocks();
+        Map<String, Object> cancelledDelivery = new HashMap<>();
+        cancelledDelivery.put("status", "cancelled");
+        cancelledDelivery.put("lease_active", true);
+        cancelledDelivery.put("dispatch_started_at", null);
+        stubDispatchLookup(conversationId, false, cancelledDelivery);
+        result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", null));
+        assertEquals(false, result.get("authorized"));
+    }
+
+    @Test
+    void alreadyStartedDispatchRemainsAuthorizedAfterHumanTakeover() {
+        UUID conversationId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        Map<String, Object> delivery = new HashMap<>();
+        delivery.put("status", "sending");
+        delivery.put("lease_active", true);
+        delivery.put("dispatch_started_at", OffsetDateTime.now());
+        stubDispatchLookup(conversationId, true, delivery);
+
+        Map<String, Object> result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", null));
+
+        assertEquals(true, result.get("authorized"));
+        verify(jdbc, never()).update(contains("SET dispatch_started_at = now()"), any(Object[].class));
     }
 
     @Test
@@ -185,6 +372,21 @@ class PlatformControllerTest {
         when(jdbc.<UUID>query(contains("SELECT id FROM organizations"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
                 .thenReturn(List.of(organizationId));
+    }
+
+    private void stubDispatchLookup(UUID conversationId, boolean humanTakeover, Map<String, Object> delivery) {
+        when(jdbc.<UUID>query(contains("SELECT conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(conversationId));
+        when(jdbc.<Boolean>query(contains("SELECT human_takeover"),
+                ArgumentMatchers.<RowMapper<Boolean>>any(), any(Object[].class)))
+                .thenReturn(List.of(humanTakeover));
+        when(jdbc.queryForList(contains("lease_until > now()"), any(Object[].class)))
+                .thenReturn(List.of(delivery));
+    }
+
+    private void resetDispatchMocks() {
+        org.mockito.Mockito.reset(jdbc);
     }
 
     private Jwt jwt(String email) {

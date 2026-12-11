@@ -17,6 +17,7 @@ type Conversation = {
   external_id: string;
   contact_name: string;
   status: string;
+  human_takeover: boolean;
   updated_at: string;
 };
 type Message = { id: string; role: string; content: string; created_at: string };
@@ -300,13 +301,12 @@ export function InboxPage() {
     }
   }
 
-  async function toggleStatus(conversation: Conversation) {
+  async function toggleHumanTakeover(conversation: Conversation) {
     setSending(true);
     setError("");
     try {
-      const status = conversation.status === "pending" ? "open" : "pending";
-      await api<void>(`/api/organizations/${organizationId}/conversations/${conversation.id}/status`, token, {
-        method: "PATCH", body: JSON.stringify({ status })
+      await api<void>(`/api/organizations/${organizationId}/conversations/${conversation.id}/human-takeover`, token, {
+        method: "PATCH", body: JSON.stringify({ humanTakeover: !conversation.human_takeover })
       });
       await loadConversations();
     } catch (cause) {
@@ -335,7 +335,7 @@ export function InboxPage() {
         {!selected ? <div className="empty-state detail-empty"><div className="empty-symbol"><MessageSquareTextIcon /></div><h3>Listos para conversar</h3><p>Selecciona una conversación para consultar sus mensajes y responder.</p></div>
           : <>
             <div className="detail-heading"><span className="contact-avatar">{selected.contact_name?.[0]?.toUpperCase() || "C"}</span><div><strong>{selected.contact_name || selected.external_id}</strong><span>{selected.channel} · {selected.external_id}</span></div>
-              {canReply && <button className="button button-light button-small" disabled={sending} onClick={() => { void toggleStatus(selected); }}>{selected.status === "pending" ? <><ArrowDownLeft size={14} /> Devolver a la IA</> : <><Shield size={14} /> Atender</>}</button>}
+              {canReply && <button className="button button-light button-small" disabled={sending} onClick={() => { void toggleHumanTakeover(selected); }}>{selected.human_takeover ? <><ArrowDownLeft size={14} /> Devolver a la IA</> : <><Shield size={14} /> Atender</>}</button>}
             </div>
             <div className="message-stream">{messages.length === 0 ? <div className="stream-empty">Todavía no hay mensajes en esta conversación.</div> : messages.map((message) => <article className={`message-bubble ${message.role}`} key={message.id}>
               <span>{message.role === "customer" ? "Cliente" : message.role === "assistant" ? "OmniSupport AI" : "Agente"} <time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></span><p>{message.content}</p>
