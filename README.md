@@ -1,80 +1,90 @@
+
 # OmniSupport AI
 
-MVP monorepo for a multi-tenant support inbox with a Spring Boot API, a React dashboard, and a TypeScript/Inngest worker. Knowledge retrieval uses PostgreSQL full-text search; it does not require pgvector or embeddings.
+Monorepo MVP para una bandeja de soporte multitenant con una API en Spring Boot, un dashboard en React y un worker en TypeScript/Inngest. La búsqueda de conocimiento usa búsqueda de texto completo de PostgreSQL; no requiere pgvector ni embeddings.
 
-## Services
+## Servicios
 
-- `core-java`: Java 21 / Spring Boot REST API, Supabase JWT verification, tenant membership checks, Flyway schema migration, and PostgreSQL text search.
-- `frontend-react`: React/TypeScript dashboard with Supabase sign-in, organizations, conversation history, and text knowledge management.
-- `ai-worker-ts`: Inbound webhook receiver, Inngest job, knowledge lookup, LLM reply generation, and reply persistence.
+- `core-java`: API REST en Java 21 / Spring Boot, verificación JWT de Supabase, validación de membresías por tenant, migraciones de esquema con Flyway y búsqueda de texto en PostgreSQL.
+- `frontend-react`: Dashboard en React/TypeScript con inicio de sesión de Supabase, organizaciones, historial de conversaciones y gestión de conocimiento en texto.
+- `ai-worker-ts`: Receptor de webhooks entrantes, job de Inngest, consulta de conocimiento, generación de respuestas con LLM y persistencia de respuestas.
 
-## Local configuration
+## Configuración local
 
-1. Copy the root `.env.example` to `.env` and set database, worker, webhook, and LLM values. The backend reads these directly from the process environment; PowerShell does not automatically load `.env`.
-   Set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact frontend origins (for example `http://localhost:5173,https://support.example.com`). Wildcards and URL paths are rejected.
-2. Set `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_CORE_API_URL` in `frontend-react/.env.local`.
-3. Copy `ai-worker-ts/.env.example` to `ai-worker-ts/.env`. Set the same `WORKER_API_KEY` and `WEBHOOK_SECRET` values used by the core API/root environment.
-4. In PowerShell, load the core API values into the current session before launching:
+1. Copia `.env.example` de la raíz a `.env` y configura los valores de base de datos, worker, webhook y LLM. El backend los lee directamente desde las variables de entorno del proceso; PowerShell no carga `.env` automáticamente.
+   Configura `CORS_ALLOWED_ORIGINS` como una lista separada por comas de orígenes exactos del frontend (por ejemplo `http://localhost:5173,https://support.example.com`). Se rechazan comodines y rutas URL.
+2. Configura `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` y `VITE_CORE_API_URL` en `frontend-react/.env.local`.
+3. Copia `ai-worker-ts/.env.example` a `ai-worker-ts/.env`. Usa los mismos valores de `WORKER_API_KEY` y `WEBHOOK_SECRET` que emplea la API principal o el entorno raíz.
+4. En PowerShell, carga los valores de la API principal en la sesión actual antes de arrancar:
 
    ```powershell
    $env:DB_URL = "jdbc:postgresql://localhost:5432/omnisupport"
    $env:DB_USER = "postgres"
-   $env:DB_PASSWORD = "<your database password>"
-   $env:SUPABASE_URL = "https://<your-project>.supabase.co"
-   $env:WORKER_API_KEY = "<shared random value>"
-   ```
+   $env:DB_PASSWORD = "<tu contraseña de base de datos>"
+   $env:SUPABASE_URL = "https://<tu-proyecto>.supabase.co"
+   $env:WORKER_API_KEY = "<valor aleatorio compartido>"
+Usa la URL y credenciales de conexión desde la configuración de tu proyecto de Supabase. No subas archivos .env al repositorio.
+5. Instala las dependencias una vez:
 
-   Use the database connection URL/credentials from your Supabase project's connection settings. Do not commit `.env` files.
-5. Install packages once:
+PowerShell
+Set-Location frontend-react; npm install
+Set-Location ..\ai-worker-ts; npm install
+Asegúrate de tener Maven 3.9+ y Java 21 disponibles en PATH. Al iniciar la API por primera vez, Flyway crea las tablas de OmniSupport en la base de datos PostgreSQL configurada. El emisor JWT se deriva como ${SUPABASE_URL}/auth/v1 manteniendo habilitada la verificación JWKS ES256.
 
-   ```powershell
-   Set-Location frontend-react; npm install
-   Set-Location ..\ai-worker-ts; npm install
-   ```
+Regístrate desde el dashboard o crea/invita un usuario en Supabase Auth. La confirmación de correo y recuperación de contraseña siguen la configuración del proyecto en Supabase.
 
-6. Ensure Maven 3.9+ and Java 21 are available in `PATH`. On first API startup, Flyway creates the OmniSupport tables in the configured PostgreSQL database. The JWT issuer is derived as `${SUPABASE_URL}/auth/v1` while ES256 JWKS verification remains enabled.
-7. Register through the dashboard or create/invite a user in Supabase Auth. Email confirmation and password recovery follow the Supabase project settings.
-8. Start the Inngest Dev Server in another terminal if using local event processing:
+Inicia Inngest Dev Server en otra terminal si vas a procesar eventos en local:
 
-   ```powershell
-   npx inngest-cli@latest dev
-   ```
+PowerShell
+npx inngest-cli@latest dev
+Desde la raíz del repositorio, levanta los servicios disponibles en ventanas separadas de PowerShell:
 
-9. From the repository root, start the available application services in separate PowerShell windows:
+PowerShell
+.\start-dev.ps1
+Endpoints principales
+GET /api/health — comprobación de estado/vida del servicio.
 
-   ```powershell
-   .\start-dev.ps1
-   ```
+GET /api/organizations / POST /api/organizations — gestión autenticada de organizaciones.
 
-## Main endpoints
+GET /api/organizations/{id}/members — lista IDs de miembros, correos conocidos, roles y fechas de ingreso.
 
-- `GET /api/health` — liveness check.
-- `GET /api/organizations` / `POST /api/organizations` — authenticated organization management.
-- `GET /api/organizations/{id}/members` — list member IDs, known emails, roles, and join dates.
-- `GET /api/organizations/{id}` / `PATCH /api/organizations/{id}` — read organization details; only owners can rename it.
-- `POST /api/organizations/{id}/invitations` — create a seven-day invitation for an email and role (`admin`, `agent`, or `viewer`). The returned token is shown once; share it through a trusted channel.
-- `POST /api/invitations/accept` — accept an invitation using its token while authenticated as the invited email address.
-- `PATCH /api/organizations/{id}/members/{userId}/role` — change a member role (`owner`, `admin`, `agent`, or `viewer`).
-- `DELETE /api/organizations/{id}/members/{userId}` — revoke a membership.
-- `GET /api/organizations/{id}/conversations` — tenant-scoped inbox.
-- `POST /api/organizations/{id}/conversations/{conversationId}/messages` — agent reply.
-- `PATCH /api/organizations/{id}/conversations/{conversationId}/human-takeover` — take over or return a conversation to AI without changing its status.
-- `PATCH /api/organizations/{id}/conversations/{conversationId}/status` — update the independent `open`, `pending`, or `closed` status.
-- `GET /api/organizations/{id}/knowledge/search?q=...` — PostgreSQL full-text search.
-- `POST /webhooks/inbound` on the worker — accepts an inbound message using `X-Webhook-Secret`.
-- `POST /webhooks/evolution` on the worker — receives Evolution `messages.upsert` events.
-- `GET /api/inngest` on the worker — Inngest function endpoint.
+GET /api/organizations/{id} / PATCH /api/organizations/{id} — consulta detalles de la organización; solo los owners pueden renombrarla.
 
-Conversation replies and status changes are available to owners, admins, and agents. Knowledge changes are available to owners and admins; all organization members can read conversations, messages, and search knowledge. Historic memberships may not have an email address until the user is added through the updated organization/invitation flows. Invitation delivery is not configured; distribute the returned token link securely.
+POST /api/organizations/{id}/invitations — crea una invitación válida por siete días para un correo y rol (admin, agent o viewer). El token devuelto se muestra una sola vez; compártelo por un canal de confianza.
 
-Only owners can rename an organization, grant the owner role, or manage owner/admin memberships. Admins can invite agents/viewers and change or remove those roles, but cannot modify owners or admins. Invitations store only a SHA-256 token digest, expire after seven days, and can be accepted only by a Supabase-authenticated user whose JWT email matches the invitation. The frontend can open an email draft or copy the link; an email delivery provider is not configured.
+POST /api/invitations/accept — acepta una invitación usando su token estando autenticado con el correo invitado.
 
-V3 adds a partial unique index for one unaccepted invitation per organization and normalized email. Active invitations are not silently replaced; repeated requests return `409 Conflict`, preserving the link already issued. Expired invitations can be reissued by atomically rotating the stored token hash. V3 checks for existing duplicate pending invitations and fails without deleting or rewriting rows if any are found.
+PATCH /api/organizations/{id}/members/{userId}/role — cambia el rol de un miembro (owner, admin, agent o viewer).
 
-The normalized worker webhook accepts `organizationId`, `channel`, `externalId`, `content`, and optional `contactName`; non-WhatsApp channels continue to persist AI replies in OmniSupport. Evolution instance mappings are configured in `ai-worker-ts/.env` using `EVOLUTION_INSTANCES` (organization ID, instance name, API base URL, and Evolution API key). Set `EVOLUTION_WEBHOOK_SECRET` to a separate shared secret and configure Evolution's per-instance webhook custom headers with `x-omnisupport-secret` set to that value before enabling the webhook. The worker rejects Evolution webhooks when this secret is missing or invalid. Evolution 2.3.8 includes an `apikey` property in webhook payloads, but OmniSupport deliberately does not treat that body field as webhook authentication.
+DELETE /api/organizations/{id}/members/{userId} — revoca una membresía.
 
-AI replies to WhatsApp are stored in the persistent `evolution_outbox`. A scheduled Inngest function claims due entries with a database lease, requests dispatch authorization from Java, sends through Evolution only after authorization, and records confirmation or retry state. V6 records the logical dispatch start in `dispatch_started_at`. Authorization and Human Takeover lock the conversation first and the outbox row second: if takeover wins, pending and unstarted `sending` entries are cancelled and cannot be authorized; if authorization wins, that delivery is considered in flight and takeover does not cancel it. A request already authorized may be sent or remain in flight after takeover because PostgreSQL cannot atomically coordinate an external HTTP request.
+GET /api/organizations/{id}/conversations — bandeja filtrada por tenant.
 
-Delivery failures are retried with increasing delays up to five total attempts; exhausted entries become `failed` instead of remaining pending. If an already-authorized attempt fails after takeover, it is cancelled rather than retried. A worker/backend failure after authorization can leave the outcome ambiguous; lease recovery can result in a repeated send if takeover is not active. If takeover is active before a worker reports the result, the expired dispatch is not retried and may remain `sending` for manual reconciliation.
+POST /api/organizations/{id}/conversations/{conversationId}/messages — respuesta de agente.
 
-Evolution API 2.3.8's text-send request does not accept a provider idempotency key. If Evolution accepts a send but the worker loses the response or fails before recording confirmation in OmniSupport, a later lease recovery may send the same text again. The outbox therefore provides durable at-least-once delivery attempts, not exactly-once WhatsApp delivery. V5 scopes inbound message uniqueness by organization, channel, source instance, and external message ID without deleting historical messages. Apply V4–V6 through the normal, authorized deployment process; the application does not run production migrations during this integration work.
+PATCH /api/organizations/{id}/conversations/{conversationId}/human-takeover — toma el control humano o devuelve la conversación a la IA sin cambiar su estado.
+
+PATCH /api/organizations/{id}/conversations/{conversationId}/status — actualiza el estado independiente open, pending o closed.
+
+GET /api/organizations/{id}/knowledge/search?q=... — búsqueda de texto completo en PostgreSQL.
+
+POST /webhooks/inbound en el worker — acepta un mensaje entrante usando X-Webhook-Secret.
+
+POST /webhooks/evolution en el worker — recibe eventos messages.upsert de Evolution.
+
+GET /api/inngest en el worker — endpoint de funciones de Inngest.
+
+Notas de arquitectura y entrega
+Las respuestas en conversaciones y cambios de estado están disponibles para owners, admins y agents. Los cambios en conocimiento están disponibles para owners y admins; todos los miembros de la organización pueden leer conversaciones, mensajes y buscar en conocimiento. Las membresías históricas pueden no tener correo electrónico hasta que el usuario se agregue mediante los flujos actualizados de organización/invitación. El envío automático de invitaciones por correo no está configurado; distribuye el enlace con el token devuelto de forma segura.
+
+Solo los owners pueden renombrar una organización, asignar el rol owner o gestionar membresías de owners/admins. Los admins pueden invitar agents/viewers y cambiar o quitar esos roles, pero no pueden modificar owners ni admins. Las invitaciones almacenan solo un hash SHA-256 del token, vencen a los siete días y solo pueden aceptarse por un usuario autenticado en Supabase cuyo correo en el JWT coincida con la invitación. El frontend puede abrir un borrador de correo o copiar el enlace; no hay un proveedor de envío de correos configurado.
+
+V3 agrega un índice único parcial para permitir una invitación no aceptada por organización y correo normalizado. Las invitaciones activas no se reemplazan en silencio; las peticiones repetidas devuelven 409 Conflict y conservan el enlace ya emitido. Las invitaciones vencidas pueden reemitirse rotando de forma atómica el hash del token almacenado. V3 revisa si ya existen invitaciones pendientes duplicadas y falla sin borrar ni reescribir filas si encuentra alguna.
+
+El webhook normalizado del worker acepta organizationId, channel, externalId, content y el campo opcional contactName; los canales distintos de WhatsApp siguen persistiendo respuestas de IA en OmniSupport. El mapeo de instancias de Evolution se configura en ai-worker-ts/.env mediante EVOLUTION_INSTANCES (ID de organización, nombre de instancia, URL base de la API y API key de Evolution). Configura EVOLUTION_WEBHOOK_SECRET con un secreto compartido independiente y define en los encabezados personalizados del webhook por instancia de Evolution x-omnisupport-secret con ese valor antes de activar el webhook. El worker rechaza webhooks de Evolution cuando este secreto falta o no es válido. Evolution 2.3.8 incluye una propiedad apikey en los payloads de webhook, pero OmniSupport deliberadamente no usa ese campo del cuerpo como autenticación del webhook.
+
+Las respuestas de IA hacia WhatsApp se guardan en la tabla persistente evolution_outbox. Una función programada de Inngest reclama las entradas pendientes con un lease en base de datos, solicita autorización de envío a Java, envía a través de Evolution solo tras recibir autorización y registra la confirmación o el estado de reintento. V6 registra el inicio lógico del envío en dispatch_started_at. La autorización y el Human Takeover bloquean primero la conversación y luego la fila del outbox: si gana el takeover, las entradas pending y las sending aún no iniciadas se cancelan y no pueden autorizarse; si gana la autorización, ese envío se considera en curso y el takeover no lo cancela. Una petición ya autorizada puede enviarse o quedar en curso tras el takeover porque PostgreSQL no puede coordinar de forma atómica una petición HTTP externa.
+
+Los fallos de entrega se reintentan con esperas crecientes hasta un máximo de cinco intentos totales; las entradas agotadas pasan a failed en lugar de seguir en pending. Si un intento ya autorizado falla después de un takeover, se cancela en lugar de reintentarse. Un fallo del worker o del backend tras la autorización puede dejar el resultado ambiguo; la recuperación de lease puede provocar un envío repetido si el takeover no está activo. Si el takeover está activo antes de que el worker reporte el resultado, el envío expirado no se reintenta y puede quedar en sending para conciliación manual.
+
+La petición de envío de texto de Evolution API 2.3.8 no acepta una clave de idempotencia del proveedor. Si Evolution acepta un envío pero el worker pierde la respuesta o falla antes de registrar la confirmación en OmniSupport, una recuperación posterior de lease puede enviar el mismo texto nuevamente. Por ello, el outbox ofrece entregas con semántica at-least-once (al menos una vez), no exactly-once en WhatsApp. V5 delimita la unicidad de mensajes entrantes por organización, canal, instancia de origen e ID externo del mensaje sin borrar mensajes históricos. Aplica V4–V6 mediante el proceso normal y autorizado de despliegue; la aplicación no ejecuta migraciones de producción durante este trabajo de integración.
