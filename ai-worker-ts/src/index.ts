@@ -22,12 +22,12 @@ const backendUrl = (process.env.CORE_API_URL ?? "http://localhost:8080").replace
 const workerApiKey = process.env.WORKER_API_KEY ?? "";
 const webhookSecret = process.env.WEBHOOK_SECRET ?? "";
 const inngestDevServerUrl = process.env.INNGEST_DEV_SERVER_URL;
+
 const inngest = new Inngest({
   id: "omnisupport-ai-worker",
-  isDev: Boolean(inngestDevServerUrl),
+  isDev: process.env.INNGEST_DEV === "1" || Boolean(inngestDevServerUrl),
   ...(inngestDevServerUrl ? { baseUrl: inngestDevServerUrl } : {})
 });
-
 async function backendRequest<T>(path: string, body: unknown): Promise<T> {
   if (!workerApiKey) {
     throw new Error("WORKER_API_KEY is required to call the core API.");
