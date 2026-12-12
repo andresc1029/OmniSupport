@@ -23,7 +23,7 @@ Monorepo MVP para una bandeja de soporte multitenant con una API en Spring Boot,
    $env:DB_PASSWORD = "<tu contraseña de base de datos>"
    $env:SUPABASE_URL = "https://<tu-proyecto>.supabase.co"
    $env:WORKER_API_KEY = "<valor aleatorio compartido>"
-Usa la URL y credenciales de conexión desde la configuración de tu proyecto de Supabase. No subas archivos .env al repositorio.
+
 5. Instala las dependencias una vez:
 
 PowerShell
