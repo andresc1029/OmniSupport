@@ -7,9 +7,8 @@ import { serve } from "inngest/express";
 import {
   loadEvolutionInstances,
   isEvolutionWebhookAuthorized,
-  normalizeChatNumber,
+  buildAiReplyPersistenceRequest,
   normalizeEvolutionWebhook,
-  requiresEvolution,
   sendEvolutionText,
   type EvolutionInstanceConfig
 } from "./evolution.js";
@@ -23,6 +22,7 @@ type InboundPayload = {
   content: string;
   externalMessageId?: string;
   instanceName?: string;
+  recipientId?: string;
 };
 
 type KnowledgeDocument = {
@@ -182,45 +182,31 @@ const processInbound = inngest.createFunction(
       return { conversationId: data.conversationId, skipped: "human_takeover" };
     }
 
-    const isWhatsApp = requiresEvolution(data.channel);
-
-    const evolutionConfig = isWhatsApp
-      ? loadEvolutionInstances().find((item) =>
-          item.organizationId === data.organizationId
-          && (!data.instanceName || item.instanceName === data.instanceName)
-        )
-      : undefined;
-
-    if (isWhatsApp && !evolutionConfig) {
-      throw new Error("No Evolution instance is configured for this organization.");
-    }
-
     const deliveryKey = data.externalMessageId
       ? `ai:${data.organizationId}:${data.channel}:${data.instanceName ?? ""}:${data.externalMessageId}`
       : undefined;
 
-    const destinationNumber = evolutionConfig
-      ? normalizeChatNumber(data.externalId)
-      : "";
+    const replyPersistenceRequest = buildAiReplyPersistenceRequest({
+      reply,
+      channel: data.channel,
+      externalId: data.externalId,
+      recipientId: data.recipientId,
+      instanceName: data.instanceName,
+      deliveryKey
+    });
 
     const saved = await step.run("save-ai-reply-and-outbox", () =>
       backendRequest<{ id: string; outboxId?: string; status?: string }>(
         `/api/internal/conversations/${data.conversationId}/reply`,
-        {
-          content: reply,
-          deliveryKey,
-          ...(evolutionConfig && destinationNumber ? {
-            destinationInstance: evolutionConfig.instanceName,
-            destinationNumber
-          } : {})
-        }
+        replyPersistenceRequest
       )
     );
 
     return {
       conversationId: data.conversationId,
       reply,
-      deliveryQueued: Boolean(saved.outboxId)
+      deliveryQueued: saved.status === "pending",
+      deliveryStatus: saved.status ?? (saved.outboxId ? "pending" : undefined)
     };
   }
 );
@@ -334,13 +320,27 @@ app.post("/webhooks/inbound", async (request: Request, response: Response) => {
   }
 
   try {
+    const {
+      organizationId,
+      channel,
+      externalId,
+      contactName,
+      content,
+      externalMessageId,
+      instanceName
+    } = payload;
     const saved = await backendRequest<{
       conversationId: string;
       duplicate: boolean;
       humanTakeover: boolean;
     }>("/api/internal/inbound", {
-      ...payload,
-      content: payload.content.trim()
+      organizationId,
+      channel,
+      externalId,
+      contactName,
+      content: content?.trim(),
+      externalMessageId,
+      sourceInstance: instanceName
     });
 
     if (!saved.duplicate && !saved.humanTakeover) {
@@ -423,6 +423,7 @@ app.post("/webhooks/evolution", async (request: Request, response: Response) => 
           content: normalized.content,
           externalMessageId: normalized.externalMessageId,
           instanceName: normalized.instanceName,
+          recipientId: normalized.recipientId,
           conversationId: saved.conversationId
         }
       });

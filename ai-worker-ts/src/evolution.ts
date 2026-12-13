@@ -12,14 +12,59 @@ export type EvolutionMessage = {
   instanceName: string;
   organizationId: string;
   externalId: string;
+  recipientId: string;
   externalMessageId: string;
   contactName: string;
   content: string;
   fromMe: boolean;
 };
 
+export type AiReplyPersistenceRequest = {
+  content: string;
+  deliveryKey?: string;
+  destinationInstance?: string;
+  destinationNumber?: string;
+};
+
 export function requiresEvolution(channel: string): boolean {
   return channel.trim().toLowerCase() === "whatsapp";
+}
+
+export function resolveEvolutionRecipient(remoteJid: string, remoteJidAlt?: string): string | null {
+  const phoneNumber = normalizePhoneJid(remoteJid);
+  if (phoneNumber) return phoneNumber;
+  const alternatePhoneNumber = remoteJidAlt ? normalizePhoneJid(remoteJidAlt) : "";
+  if (alternatePhoneNumber) return alternatePhoneNumber;
+  return isLidJid(remoteJid) ? remoteJid : null;
+}
+
+export function normalizeEvolutionRecipient(recipientId: string): string | null {
+  const phoneNumber = normalizeChatNumber(recipientId);
+  if (phoneNumber) return phoneNumber;
+  return isLidJid(recipientId) ? recipientId : null;
+}
+
+export function buildAiReplyPersistenceRequest(input: {
+  reply: string;
+  channel: string;
+  externalId: string;
+  recipientId?: string;
+  instanceName?: string;
+  deliveryKey?: string;
+}): AiReplyPersistenceRequest {
+  const request: AiReplyPersistenceRequest = { content: input.reply };
+  if (input.deliveryKey) request.deliveryKey = input.deliveryKey;
+
+  if (requiresEvolution(input.channel)) {
+    request.destinationInstance = input.instanceName ?? "";
+    const recipientId = input.recipientId
+      ? normalizeEvolutionRecipient(input.recipientId)
+      : null;
+    const recipient = recipientId ?? resolveEvolutionRecipient(input.externalId);
+    if (recipient) request.destinationNumber = recipient;
+  }
+
+  return request;
 }
 
 export function loadEvolutionInstances(env: NodeJS.ProcessEnv = process.env): EvolutionInstanceConfig[] {
@@ -80,29 +125,24 @@ export function normalizeEvolutionWebhook(body: unknown): EvolutionMessage | nul
 
   if (keyValue.fromMe === true) return null;
 
-  const remoteJid =
-    typeof keyValue.remoteJid === "string" ? keyValue.remoteJid : "";
-
-  if (
-    remoteJid.endsWith("@g.us") ||
-    remoteJid === "status@broadcast"
-  ) return null;
+  const remoteJid = typeof keyValue.remoteJid === "string"
+    ? keyValue.remoteJid.trim()
+    : "";
 
   const remoteJidAlt =
     typeof keyValue.remoteJidAlt === "string"
-      ? keyValue.remoteJidAlt
+      ? keyValue.remoteJidAlt.trim()
       : "";
 
-  const isValidPhoneJid = (value: string): boolean =>
-    /@(s\.whatsapp\.net|c\.us)$/.test(value) &&
-    normalizeChatNumber(value) !== "";
+  if (
+    !remoteJid ||
+    remoteJid.endsWith("@g.us") ||
+    remoteJid === "status@broadcast" ||
+    (!normalizePhoneJid(remoteJid) && !isLidJid(remoteJid))
+  ) return null;
 
-  const externalId = [
-    remoteJid,
-    remoteJidAlt
-  ].find(isValidPhoneJid);
-
-  if (!externalId) return null;
+  const recipientId = resolveEvolutionRecipient(remoteJid, remoteJidAlt);
+  if (!recipientId) return null;
 
   const externalMessageId =
     typeof keyValue.id === "string" ? keyValue.id : "";
@@ -158,13 +198,14 @@ export function normalizeEvolutionWebhook(body: unknown): EvolutionMessage | nul
       ? message.pushName.trim()
       : "";
 
-  const contactName = pushName || externalId.split("@")[0];
+  const contactName = pushName || remoteJid.split("@")[0];
 
   return {
     event: "messages.upsert",
     instanceName,
     organizationId: "",
-    externalId,
+    externalId: remoteJid,
+    recipientId,
     externalMessageId,
     contactName,
     content,
@@ -201,11 +242,26 @@ export function normalizeChatNumber(externalId: string): string {
   return /^\d{8,15}$/.test(digits) ? digits : "";
 }
 
+function normalizePhoneJid(value: string): string {
+  return /@(s\.whatsapp\.net|c\.us)$/.test(value)
+    ? normalizeChatNumber(value)
+    : "";
+}
+
+function isLidJid(value: string): boolean {
+  return /^\d+@lid$/.test(value);
+}
+
 export async function sendEvolutionText(
   config: EvolutionInstanceConfig,
-  number: string,
+  recipientId: string,
   text: string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  const recipient = normalizeEvolutionRecipient(recipientId);
+  if (!recipient) {
+    return { ok: false, error: "Evolution recipient identifier is invalid." };
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
@@ -217,7 +273,7 @@ export async function sendEvolutionText(
           apikey: config.apiKey,
           "content-type": "application/json"
         },
-        body: JSON.stringify({ number, text }),
+        body: JSON.stringify({ number: recipient, text }),
         signal: controller.signal
       }
     );

@@ -20,8 +20,8 @@ Monorepo MVP para una bandeja de soporte multitenant con una API en Spring Boot,
    ```powershell
    $env:DB_URL = "jdbc:postgresql://localhost:5432/omnisupport"
    $env:DB_USER = "postgres"
-   $env:DB_PASSWORD = "<tu contraseña de base de datos>"
-   $env:SUPABASE_URL = "https://<tu-proyecto>.supabase.co"
+   $env:DB_PASSWORD = "< contraseña de base de datos>"
+   $env:SUPABASE_URL = "https://<proyecto>.supabase.co"
    $env:WORKER_API_KEY = "<valor aleatorio compartido>"
 
 5. Instala las dependencias una vez:
@@ -82,6 +82,8 @@ Solo los owners pueden renombrar una organización, asignar el rol owner o gesti
 V3 agrega un índice único parcial para permitir una invitación no aceptada por organización y correo normalizado. Las invitaciones activas no se reemplazan en silencio; las peticiones repetidas devuelven 409 Conflict y conservan el enlace ya emitido. Las invitaciones vencidas pueden reemitirse rotando de forma atómica el hash del token almacenado. V3 revisa si ya existen invitaciones pendientes duplicadas y falla sin borrar ni reescribir filas si encuentra alguna.
 
 El webhook normalizado del worker acepta organizationId, channel, externalId, content y el campo opcional contactName; los canales distintos de WhatsApp siguen persistiendo respuestas de IA en OmniSupport. El mapeo de instancias de Evolution se configura en ai-worker-ts/.env mediante EVOLUTION_INSTANCES (ID de organización, nombre de instancia, URL base de la API y API key de Evolution). Configura EVOLUTION_WEBHOOK_SECRET con un secreto compartido independiente y define en los encabezados personalizados del webhook por instancia de Evolution x-omnisupport-secret con ese valor antes de activar el webhook. El worker rechaza webhooks de Evolution cuando este secreto falta o no es válido. Evolution 2.3.8 incluye una propiedad apikey en los payloads de webhook, pero OmniSupport deliberadamente no usa ese campo del cuerpo como autenticación del webhook.
+
+Para mensajes WhatsApp con LID, OmniSupport conserva `key.remoteJid` como identificador de conversación y usa `remoteJidAlt` como destinatario telefónico solo si el JID es válido. Sin un alternativo telefónico, el worker intenta enviar el LID original sin transformarlo en número. En Evolution 2.3.8, el DTO de `sendText` define `number` como string y `createJid` conserva los valores terminados en `@lid`; esto confirma que se puede intentar el identificador exacto, no que WhatsApp acepte cada envío LID. La operación `chat/whatsappNumbers` puede devolver un JID telefónico si Evolution ya tiene esa asociación en caché; para un LID sin asociación devuelve el propio LID, así que no resuelve cualquier LID a un número. Cuando no existe destinatario utilizable, la respuesta de IA se guarda y el outbox queda `failed`; los rechazos del proveedor se registran mediante el flujo de reintentos existente.
 
 Las respuestas de IA hacia WhatsApp se guardan en la tabla persistente evolution_outbox. Una función programada de Inngest reclama las entradas pendientes con un lease en base de datos, solicita autorización de envío a Java, envía a través de Evolution solo tras recibir autorización y registra la confirmación o el estado de reintento. V6 registra el inicio lógico del envío en dispatch_started_at. La autorización y el Human Takeover bloquean primero la conversación y luego la fila del outbox: si gana el takeover, las entradas pending y las sending aún no iniciadas se cancelan y no pueden autorizarse; si gana la autorización, ese envío se considera en curso y el takeover no lo cancela. Una petición ya autorizada puede enviarse o quedar en curso tras el takeover porque PostgreSQL no puede coordinar de forma atómica una petición HTTP externa.
 

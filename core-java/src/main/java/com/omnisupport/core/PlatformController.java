@@ -447,7 +447,7 @@ public class PlatformController {
         requireWorkerKey(suppliedKey);
         String content = requiredText(request.content(), "Reply content is required.");
         Map<String, Object> conversation = jdbc.queryForMap("""
-                SELECT organization_id, external_id, human_takeover
+                SELECT organization_id, external_id, channel, human_takeover
                 FROM conversations WHERE id = ? FOR UPDATE
                 """, conversationId);
         if (Boolean.TRUE.equals(conversation.get("human_takeover"))) {
@@ -504,22 +504,33 @@ public class PlatformController {
         UUID messageId = messageIds.get(0);
         jdbc.update("UPDATE conversations SET updated_at = now() WHERE id = ?", conversationId);
         if (deliveryKey == null || deliveryKey.isBlank()
-                || request.destinationInstance() == null || request.destinationInstance().isBlank()) {
+                || !"whatsapp".equalsIgnoreCase(String.valueOf(conversation.get("channel")).trim())) {
             return Map.of("id", messageId, "duplicate", false);
         }
-        String destinationInstance = request.destinationInstance().trim();
-        String destinationNumber = request.destinationNumber() == null || request.destinationNumber().isBlank()
-                ? String.valueOf(conversation.get("external_id"))
-                : request.destinationNumber().trim();
+        String destinationInstance = request.destinationInstance() == null
+                ? ""
+                : request.destinationInstance().trim();
+        boolean hasDestination = request.destinationNumber() != null
+                && !request.destinationNumber().isBlank();
+        String destinationNumber = hasDestination
+                ? request.destinationNumber().trim()
+                : String.valueOf(conversation.get("external_id"));
+        boolean canDispatch = !destinationInstance.isBlank() && hasDestination;
+        String deliveryStatus = canDispatch ? "pending" : "failed";
+        String deliveryError = canDispatch
+                ? null
+                : !hasDestination
+                        ? "No valid Evolution recipient was resolved; AI reply was saved without delivery."
+                        : "No Evolution instance was configured; AI reply was saved without delivery.";
         UUID outboxId = jdbc.queryForObject("""
                 INSERT INTO evolution_outbox (
                     message_id, conversation_id, organization_id, delivery_key,
-                    destination_instance, destination_number, payload_text
+                    destination_instance, destination_number, payload_text, status, last_error
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
                 """, UUID.class, messageId, conversationId, conversation.get("organization_id"),
-                deliveryKey.trim(), destinationInstance, destinationNumber, content);
-        return Map.of("id", messageId, "outboxId", outboxId, "status", "pending", "duplicate", false);
+                deliveryKey.trim(), destinationInstance, destinationNumber, content, deliveryStatus, deliveryError);
+        return Map.of("id", messageId, "outboxId", outboxId, "status", deliveryStatus, "duplicate", false);
     }
 
     @GetMapping("/internal/conversations/{conversationId}/control")

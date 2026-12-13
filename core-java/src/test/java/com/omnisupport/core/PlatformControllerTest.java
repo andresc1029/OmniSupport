@@ -7,6 +7,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.server.ResponseStatusException;
+import org.mockito.ArgumentCaptor;
 
 import java.util.HashMap;
 import java.time.OffsetDateTime;
@@ -17,6 +18,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
@@ -215,6 +217,69 @@ class PlatformControllerTest {
         assertEquals(true, result.get("duplicate"));
         verify(jdbc, never()).query(contains("INSERT INTO messages"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
+    }
+
+    @Test
+    void assistantReplyQueuesAnExactLidRecipientWithoutConvertingIt() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.queryForMap(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(Map.of("organization_id", organizationId,
+                        "external_id", "112755893895354@lid", "channel", "whatsapp",
+                        "human_takeover", false));
+        when(jdbc.queryForList(contains("WHERE m.delivery_key = ?"), any(Object[].class)))
+                .thenReturn(List.of());
+        when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(messageId));
+        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+
+        Map<String, Object> result = controller.addAssistantReply("worker-key", conversationId,
+                new PlatformController.ReplyRequest("AI response", "delivery-lid", "main",
+                        "112755893895354@lid"));
+
+        assertEquals(outboxId, result.get("outboxId"));
+        assertEquals("pending", result.get("status"));
+        ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
+        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        assertEquals("112755893895354@lid", outboxArguments.getValue()[5]);
+        assertEquals("pending", outboxArguments.getValue()[7]);
+    }
+
+    @Test
+    void assistantReplyIsSavedAndOutboxMarkedFailedWithoutAResolvedRecipient() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.queryForMap(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(Map.of("organization_id", organizationId,
+                        "external_id", "opaque@unknown", "channel", "whatsapp",
+                        "human_takeover", false));
+        when(jdbc.queryForList(contains("WHERE m.delivery_key = ?"), any(Object[].class)))
+                .thenReturn(List.of());
+        when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(messageId));
+        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+
+        Map<String, Object> result = controller.addAssistantReply("worker-key", conversationId,
+                new PlatformController.ReplyRequest("AI response", "delivery-unresolved", "main", null));
+
+        assertEquals(messageId, result.get("id"));
+        assertEquals(outboxId, result.get("outboxId"));
+        assertEquals("failed", result.get("status"));
+        verify(jdbc).query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
+        ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
+        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        assertEquals("opaque@unknown", outboxArguments.getValue()[5]);
+        assertEquals("failed", outboxArguments.getValue()[7]);
+        assertTrue(String.valueOf(outboxArguments.getValue()[8]).contains("without delivery"));
     }
 
     @Test

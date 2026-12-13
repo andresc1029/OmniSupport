@@ -3,11 +3,14 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import {
+  buildAiReplyPersistenceRequest,
   loadEvolutionInstances,
   isEvolutionWebhookAuthorized,
   normalizeChatNumber,
+  normalizeEvolutionRecipient,
   normalizeEvolutionWebhook,
-  requiresEvolution
+  requiresEvolution,
+  sendEvolutionText
 } from "./evolution.js";
 import { drainOutbox, type ClaimedOutbox } from "./outbox.js";
 
@@ -31,13 +34,14 @@ test("normalizes a valid Evolution text message", () => {
   assert.ok(result);
   assert.equal(result.instanceName, "main");
   assert.equal(result.externalId, "5215512345678@s.whatsapp.net");
+  assert.equal(result.recipientId, "5215512345678");
   assert.equal(result.externalMessageId, "wamid-123");
   assert.equal(result.contactName, "Cliente");
   assert.equal(result.content, "Hola,\nÂ¿cÃ³mo estÃ¡n?");
 });
 
 
-test("does not use top-level sender as contact when remoteJid is LID", () => {
+test("preserves a LID as conversation identity and recipient without a phone alternate", () => {
   const result = normalizeEvolutionWebhook({
     ...validPayload,
     sender: "573000000000@s.whatsapp.net",
@@ -51,10 +55,12 @@ test("does not use top-level sender as contact when remoteJid is LID", () => {
     }
   });
 
-  assert.equal(result, null);
+  assert.ok(result);
+  assert.equal(result.externalId, "112755893895354@lid");
+  assert.equal(result.recipientId, "112755893895354@lid");
 });
 
-test("uses remoteJidAlt before sender when remoteJid is LID", () => {
+test("uses a valid remoteJidAlt as recipient but preserves the original LID", () => {
   const result = normalizeEvolutionWebhook({
     ...validPayload,
     sender: "573000000001@s.whatsapp.net",
@@ -69,10 +75,28 @@ test("uses remoteJidAlt before sender when remoteJid is LID", () => {
   });
 
   assert.ok(result);
-  assert.equal(result.externalId, "573000000002@s.whatsapp.net");
+  assert.equal(result.externalId, "112755893895354@lid");
+  assert.equal(result.recipientId, "573000000002");
 });
 
-test("ignores LID messages without a valid phone JID", () => {
+test("keeps the primary phone JID when the webhook also includes an alternate", () => {
+  const result = normalizeEvolutionWebhook({
+    ...validPayload,
+    data: {
+      ...validPayload.data,
+      key: {
+        ...validPayload.data.key,
+        remoteJidAlt: "15551234567@c.us"
+      }
+    }
+  });
+
+  assert.ok(result);
+  assert.equal(result.externalId, "5215512345678@s.whatsapp.net");
+  assert.equal(result.recipientId, "5215512345678");
+});
+
+test("falls back to the original LID when remoteJidAlt is not a valid phone JID", () => {
   const result = normalizeEvolutionWebhook({
     ...validPayload,
     data: {
@@ -80,12 +104,159 @@ test("ignores LID messages without a valid phone JID", () => {
       key: {
         ...validPayload.data.key,
         remoteJid: "112755893895354@lid",
-        remoteJidAlt: undefined
+        remoteJidAlt: "573000000002@lid"
       }
     }
   });
 
-  assert.equal(result, null);
+  assert.ok(result);
+  assert.equal(result.externalId, "112755893895354@lid");
+  assert.equal(result.recipientId, "112755893895354@lid");
+});
+
+test("normalizes @c.us chats and rejects unsupported recipient domains", () => {
+  const cUsResult = normalizeEvolutionWebhook({
+    ...validPayload,
+    data: {
+      ...validPayload.data,
+      key: { ...validPayload.data.key, remoteJid: "15551234567@c.us" }
+    }
+  });
+  assert.ok(cUsResult);
+  assert.equal(cUsResult.externalId, "15551234567@c.us");
+  assert.equal(cUsResult.recipientId, "15551234567");
+
+  assert.equal(normalizeEvolutionWebhook({
+    ...validPayload,
+    data: {
+      ...validPayload.data,
+      key: { ...validPayload.data.key, remoteJid: "opaque@unknown" }
+    }
+  }), null);
+});
+
+test("persists an AI reply even if the WhatsApp recipient cannot be resolved", () => {
+  const request = buildAiReplyPersistenceRequest({
+    reply: "Respuesta generada",
+    channel: "whatsapp",
+    externalId: "opaque@unknown",
+    instanceName: "main",
+    deliveryKey: "ai:org:whatsapp:main:message-1"
+  });
+
+  assert.deepEqual(request, {
+    content: "Respuesta generada",
+    deliveryKey: "ai:org:whatsapp:main:message-1",
+    destinationInstance: "main"
+  });
+});
+
+test("uses the supplied phone or exact LID, never infers a phone number", () => {
+  assert.equal(normalizeEvolutionRecipient("5215512345678@s.whatsapp.net"), "5215512345678");
+  assert.equal(normalizeEvolutionRecipient("15551234567@c.us"), "15551234567");
+  assert.equal(normalizeEvolutionRecipient("112755893895354@lid"), "112755893895354@lid");
+  assert.equal(normalizeEvolutionRecipient("112755893895354@unknown"), null);
+});
+
+test("sends a LID unchanged through Evolution's number field", async (context) => {
+  let body: Record<string, unknown> | undefined;
+  context.mock.method(globalThis, "fetch", async (
+    _input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1]
+  ) => {
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(null, { status: 201 });
+  });
+
+  const result = await sendEvolutionText({
+    organizationId: "00000000-0000-4000-8000-000000000001",
+    instanceName: "main",
+    baseUrl: "http://localhost:8081",
+    apiKey: "test-key"
+  }, "112755893895354@lid", "Respuesta");
+
+  assert.deepEqual(result, { ok: true });
+  assert.deepEqual(body, {
+    number: "112755893895354@lid",
+    text: "Respuesta"
+  });
+});
+
+test("does not send an invalid recipient to Evolution", async (context) => {
+  let calls = 0;
+  context.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return new Response(null, { status: 201 });
+  });
+
+  const result = await sendEvolutionText({
+    organizationId: "00000000-0000-4000-8000-000000000001",
+    instanceName: "main",
+    baseUrl: "http://localhost:8081",
+    apiKey: "test-key"
+  }, "opaque@unknown", "Respuesta");
+
+  assert.deepEqual(result, {
+    ok: false,
+    error: "Evolution recipient identifier is invalid."
+  });
+  assert.equal(calls, 0);
+});
+
+test("keeps the generated reply when Evolution rejects delivery to its exact LID", async (context) => {
+  const persistenceRequest = buildAiReplyPersistenceRequest({
+    reply: "Respuesta conservada",
+    channel: "whatsapp",
+    externalId: "112755893895354@lid",
+    recipientId: "112755893895354@lid",
+    instanceName: "main",
+    deliveryKey: "ai:org:whatsapp:main:message-lid"
+  });
+  let sentRecipient: unknown;
+  context.mock.method(globalThis, "fetch", async (
+    _input: Parameters<typeof fetch>[0],
+    init?: Parameters<typeof fetch>[1]
+  ) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    sentRecipient = body.number;
+    return new Response(JSON.stringify({
+      status: 400,
+      error: "Bad Request",
+      response: { message: [{ jid: "112755893895354@s.whatsapp.net", exists: false }] }
+    }), { status: 400 });
+  });
+
+  const delivery: ClaimedOutbox = {
+    id: "outbox-lid",
+    destination_instance: "main",
+    destination_number: persistenceRequest.destinationNumber ?? "",
+    payload_text: persistenceRequest.content,
+    lease_token: "lease-lid"
+  };
+  let failure: string | undefined;
+  let confirmed = false;
+  await drainOutbox({
+    claim: async () => delivery,
+    authorize: async () => true,
+    send: (item) => sendEvolutionText({
+      organizationId: "00000000-0000-4000-8000-000000000001",
+      instanceName: "main",
+      baseUrl: "http://localhost:8081",
+      apiKey: "test-key"
+    }, item.destination_number, item.payload_text),
+    confirm: async () => {
+      confirmed = true;
+    },
+    fail: async (_item, error) => {
+      failure = error;
+    }
+  }, 1);
+
+  assert.equal(persistenceRequest.content, "Respuesta conservada");
+  assert.equal(delivery.payload_text, "Respuesta conservada");
+  assert.equal(sentRecipient, "112755893895354@lid");
+  assert.equal(confirmed, false);
+  assert.match(failure ?? "", /HTTP 400/);
 });
 test("ignores fromMe and unsupported events", () => {
   assert.equal(normalizeEvolutionWebhook({
