@@ -133,6 +133,21 @@ class HumanTakeoverDispatchPostgresTest {
                 assertEquals("pending", jdbc.queryForObject(
                         "SELECT status FROM evolution_outbox WHERE id = ?", String.class, preclaimOutbox));
 
+                UUID agentConversation = UUID.randomUUID();
+                UUID agentOutbox = UUID.randomUUID();
+                insertPendingOutbox(jdbc, organizationId, agentConversation, agentOutbox);
+                jdbc.update("UPDATE messages SET role = 'agent' WHERE id = ?", agentOutbox);
+                jdbc.update("UPDATE conversations SET human_takeover = TRUE WHERE id = ?", agentConversation);
+                assertEquals(agentOutbox, controller.claimOutbox("worker-key").get("id"));
+                assertEquals(true, controller.beginOutboxDispatch("worker-key", agentOutbox,
+                        new PlatformController.OutboxResultRequest(
+                                jdbc.queryForObject("SELECT lease_token FROM evolution_outbox WHERE id = ?",
+                                        UUID.class, agentOutbox).toString(), null)).get("authorized"));
+                assertEquals("pending", controller.markOutboxFailed("worker-key", agentOutbox,
+                        new PlatformController.OutboxResultRequest(
+                                jdbc.queryForObject("SELECT lease_token FROM evolution_outbox WHERE id = ?",
+                                        UUID.class, agentOutbox).toString(), "send failed")).get("status"));
+
                 UUID expiredConversation = UUID.randomUUID();
                 UUID expiredOutbox = UUID.randomUUID();
                 UUID expiredLease = UUID.randomUUID();
@@ -209,8 +224,15 @@ class HumanTakeoverDispatchPostgresTest {
                 )
                 """);
         jdbc.execute("""
+                CREATE TABLE messages (
+                    id UUID PRIMARY KEY,
+                    role TEXT NOT NULL
+                )
+                """);
+        jdbc.execute("""
                 CREATE TABLE evolution_outbox (
                     id UUID PRIMARY KEY,
+                    message_id UUID NOT NULL UNIQUE REFERENCES messages(id),
                     conversation_id UUID NOT NULL REFERENCES conversations(id),
                     organization_id UUID NOT NULL REFERENCES organizations(id),
                     destination_instance TEXT NOT NULL DEFAULT 'main',
@@ -238,12 +260,13 @@ class HumanTakeoverDispatchPostgresTest {
 
     private static void insertSendingOutboxRow(
             JdbcTemplate jdbc, UUID organizationId, UUID conversationId, UUID outboxId, UUID leaseToken) {
+        jdbc.update("INSERT INTO messages (id, role) VALUES (?, 'assistant')", outboxId);
         jdbc.update("""
                 INSERT INTO evolution_outbox (
-                    id, conversation_id, organization_id, status, attempts, lease_token, lease_until
+                    id, message_id, conversation_id, organization_id, status, attempts, lease_token, lease_until
                 )
-                VALUES (?, ?, ?, 'sending', 1, ?, now() + interval '1 minute')
-                """, outboxId, conversationId, organizationId, leaseToken);
+                VALUES (?, ?, ?, ?, 'sending', 1, ?, now() + interval '1 minute')
+                """, outboxId, outboxId, conversationId, organizationId, leaseToken);
     }
 
     private static void insertPendingOutbox(
@@ -255,12 +278,13 @@ class HumanTakeoverDispatchPostgresTest {
 
     private static void insertPendingOutboxRow(
             JdbcTemplate jdbc, UUID organizationId, UUID conversationId, UUID outboxId) {
+        jdbc.update("INSERT INTO messages (id, role) VALUES (?, 'assistant')", outboxId);
         jdbc.update("""
                 INSERT INTO evolution_outbox (
-                    id, conversation_id, organization_id, status, attempts, next_attempt_at
+                    id, message_id, conversation_id, organization_id, status, attempts, next_attempt_at
                 )
-                VALUES (?, ?, ?, 'pending', 0, now())
-                """, outboxId, conversationId, organizationId);
+                VALUES (?, ?, ?, ?, 'pending', 0, now())
+                """, outboxId, outboxId, conversationId, organizationId);
     }
 
     private static void createSchema(String url, String user, String password, String schema) throws Exception {

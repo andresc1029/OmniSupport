@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowDownLeft, ArrowLeft, ArrowRight, BookOpen, Check, ChevronDown, FileText,
   Inbox, LogOut, Mail, Plus, Search, Settings, Shield, UserPlus, Users, X
@@ -20,7 +20,14 @@ type Conversation = {
   human_takeover: boolean;
   updated_at: string;
 };
-type Message = { id: string; role: string; content: string; created_at: string };
+type Message = {
+  id: string;
+  role: string;
+  content: string;
+  created_at: string;
+  delivery_status: string | null;
+  delivery_error: string | null;
+};
 type SearchResult = { id: string; title: string; excerpt: string };
 type Member = { user_id: string; email: string | null; role: Role; created_at: string };
 type WorkspaceValue = {
@@ -246,6 +253,7 @@ export function InboxPage() {
   const [reply, setReply] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const pendingDeliveryKey = useRef<{ conversationId: string; key: string } | null>(null);
   const canReply = organization?.role !== "viewer";
 
   async function loadConversations() {
@@ -281,17 +289,52 @@ export function InboxPage() {
     return () => { active = false; };
   }, [token, organizationId, selectedId, setError]);
 
+  useEffect(() => {
+    if (!selectedId || !messages.some((message) =>
+      message.delivery_status === "pending" || message.delivery_status === "sending"
+    )) return;
+
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void api<Message[]>(
+        `/api/organizations/${organizationId}/conversations/${selectedId}/messages`,
+        token
+      ).then((updated) => {
+        if (active) setMessages(updated);
+      }).catch((cause: unknown) => {
+        if (active) setError(errorText(cause));
+      });
+    }, 5000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [token, organizationId, selectedId, messages, setError]);
+
   async function submitReply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!reply.trim() || !selectedId) return;
     setSending(true);
     setError("");
     try {
-      await api(`/api/organizations/${organizationId}/conversations/${selectedId}/messages`, token, {
+      if (pendingDeliveryKey.current?.conversationId !== selectedId) {
+        pendingDeliveryKey.current = { conversationId: selectedId, key: window.crypto.randomUUID() };
+      }
+      await api<{ id: string; status?: string }>(
+        `/api/organizations/${organizationId}/conversations/${selectedId}/messages`, token, {
         method: "POST",
-        body: JSON.stringify({ content: reply.trim() })
+        body: JSON.stringify({
+          content: reply.trim(),
+          deliveryKey: pendingDeliveryKey.current.key
+        })
       });
+      pendingDeliveryKey.current = null;
       setReply("");
+      setConversations((current) => current.map((conversation) =>
+        conversation.id === selectedId
+          ? { ...conversation, human_takeover: true }
+          : conversation
+      ));
       const updated = await api<Message[]>(`/api/organizations/${organizationId}/conversations/${selectedId}/messages`, token);
       setMessages(updated);
     } catch (cause) {
@@ -339,6 +382,12 @@ export function InboxPage() {
             </div>
             <div className="message-stream">{messages.length === 0 ? <div className="stream-empty">Todavía no hay mensajes en esta conversación.</div> : messages.map((message) => <article className={`message-bubble ${message.role}`} key={message.id}>
               <span>{message.role === "customer" ? "Cliente" : message.role === "assistant" ? "OmniSupport AI" : "Agente"} <time>{new Date(message.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></span><p>{message.content}</p>
+              {message.delivery_status && <small className={`delivery-status ${message.delivery_status}`} title={message.delivery_error ?? undefined}>
+                WhatsApp: {message.delivery_status === "delivered" ? "entregado"
+                  : message.delivery_status === "sending" ? "enviando"
+                    : message.delivery_status === "pending" ? "pendiente"
+                      : message.delivery_status === "cancelled" ? "cancelado" : "fallido"}
+              </small>}
             </article>)}</div>
             {canReply ? <form className="reply-composer" onSubmit={submitReply}><textarea value={reply} onChange={(event) => setReply(event.target.value)} placeholder="Escribe una respuesta…" rows={2} maxLength={10000} required /><div><span>La respuesta se guardará en el historial.</span><button className="button button-dark button-small" disabled={sending || !reply.trim()}>{sending ? "Enviando…" : "Enviar respuesta"} <ArrowRight size={14} /></button></div></form>
               : <div className="read-only-note"><Shield size={14} /> Tienes acceso de solo lectura a esta conversación.</div>}

@@ -223,6 +223,9 @@ h1, h2, h3, p { margin-top: 0; }
 .message-bubble > span { display: flex; justify-content: space-between; gap: 14px; color: #73776b; font-size: 8px; font-weight: 700; }
 .message-bubble time { color: #a2a39e; font-weight: 400; }
 .message-bubble p { margin: 6px 0 0; color: #3e403b; font-size: 10px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.delivery-status { display: block; margin-top: 6px; color: #888b83; font-size: 8px; }
+.delivery-status.delivered { color: #48865f; }
+.delivery-status.failed, .delivery-status.cancelled { color: #b14c46; }
 .reply-composer { display: grid; gap: 8px; padding: 11px 13px; border-top: 1px solid #efefed; }
 .reply-composer textarea { min-height: 48px; padding: 9px; border-color: #e8e8e5; font-size: 10px; }
 .reply-composer > div { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

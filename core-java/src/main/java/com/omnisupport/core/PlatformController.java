@@ -244,9 +244,11 @@ public class PlatformController {
             @AuthenticationPrincipal Jwt jwt) {
         requireMember(organizationId, jwt.getSubject());
         return jdbc.queryForList("""
-                SELECT m.id, m.role, m.content, m.created_at
+                SELECT m.id, m.role, m.content, m.created_at,
+                       o.status AS delivery_status, o.last_error AS delivery_error
                 FROM messages m
                 JOIN conversations c ON c.id = m.conversation_id
+                LEFT JOIN evolution_outbox o ON o.message_id = m.id
                 WHERE c.organization_id = ? AND c.id = ?
                 ORDER BY m.created_at
                 """, organizationId, conversationId);
@@ -263,7 +265,7 @@ public class PlatformController {
         requireRole(organizationId, jwt.getSubject(), Set.of("owner", "admin", "agent"));
         String content = requiredText(request.content(), "Message content is required.");
         List<Map<String, Object>> conversations = jdbc.queryForList("""
-                SELECT id, organization_id, external_id, human_takeover FROM conversations
+                SELECT id, organization_id, external_id, channel, human_takeover FROM conversations
                 WHERE id = ? AND organization_id = ?
                 FOR UPDATE
                 """, conversationId, organizationId);
@@ -271,6 +273,18 @@ public class PlatformController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Conversation not found.");
         }
         Map<String, Object> conversation = conversations.get(0);
+        String deliveryKey = request.deliveryKey() == null || request.deliveryKey().isBlank()
+                ? "agent:" + UUID.randomUUID()
+                : "agent:" + request.deliveryKey().trim();
+        List<Map<String, Object>> existing = jdbc.queryForList("""
+                SELECT m.id AS message_id, o.id AS outbox_id, o.status
+                FROM messages m
+                LEFT JOIN evolution_outbox o ON o.message_id = m.id
+                WHERE m.delivery_key = ? AND m.conversation_id = ?
+                """, deliveryKey, conversationId);
+        if (!existing.isEmpty()) {
+            return existingAgentReply(existing.get(0));
+        }
         jdbc.update("""
                 UPDATE conversations SET human_takeover = TRUE, updated_at = now()
                 WHERE id = ? AND organization_id = ?
@@ -281,18 +295,76 @@ public class PlatformController {
                     lease_token = NULL, lease_until = NULL, dispatch_started_at = NULL,
                     updated_at = now()
                 WHERE conversation_id = ?
+                  AND EXISTS (
+                      SELECT 1 FROM messages m
+                      WHERE m.id = evolution_outbox.message_id AND m.role = 'assistant'
+                  )
                   AND (status = 'pending'
                        OR (status = 'sending' AND dispatch_started_at IS NULL))
                 """, conversationId);
-        UUID messageId = jdbc.queryForObject("""
-                INSERT INTO messages (conversation_id, role, content)
-                SELECT id, 'agent', ? FROM conversations
+        List<UUID> messageIds = jdbc.query("""
+                INSERT INTO messages (conversation_id, role, content, delivery_key)
+                SELECT id, 'agent', ?, ? FROM conversations
                 WHERE id = ? AND organization_id = ?
+                ON CONFLICT (delivery_key) WHERE delivery_key IS NOT NULL DO NOTHING
                 RETURNING id
-                """, UUID.class, content, conversationId, organizationId);
+                """, (result, row) -> result.getObject("id", UUID.class),
+                content, deliveryKey, conversationId, organizationId);
+        if (messageIds.isEmpty()) {
+            List<Map<String, Object>> duplicate = jdbc.queryForList("""
+                    SELECT m.id AS message_id, o.id AS outbox_id, o.status
+                    FROM messages m
+                    LEFT JOIN evolution_outbox o ON o.message_id = m.id
+                    WHERE m.delivery_key = ? AND m.conversation_id = ?
+                    """, deliveryKey, conversationId);
+            if (!duplicate.isEmpty()) return existingAgentReply(duplicate.get(0));
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Agent message was not accepted.");
+        }
+        UUID messageId = messageIds.get(0);
         jdbc.update("UPDATE conversations SET updated_at = now() WHERE id = ? AND organization_id = ?",
                 conversationId, organizationId);
-        return Map.of("id", messageId);
+        if (!"whatsapp".equalsIgnoreCase(String.valueOf(conversation.get("channel")).trim())) {
+            return Map.of("id", messageId, "duplicate", false);
+        }
+
+        List<Map<String, Object>> sourceInstances = jdbc.queryForList("""
+                SELECT source_instance FROM messages
+                WHERE conversation_id = ? AND role = 'customer' AND source_instance <> ''
+                ORDER BY created_at DESC LIMIT 1
+                """, conversationId);
+        String sourceInstance = sourceInstances.isEmpty()
+                ? ""
+                : nullToEmpty(String.valueOf(sourceInstances.get(0).get("source_instance")));
+        List<Map<String, Object>> knownDestinations = jdbc.queryForList("""
+                SELECT destination_instance, destination_number FROM evolution_outbox
+                WHERE conversation_id = ? AND destination_instance <> '' AND destination_number <> ''
+                ORDER BY created_at DESC LIMIT 1
+                """, conversationId);
+        String destinationInstance = !sourceInstance.isBlank()
+                ? sourceInstance
+                : knownDestinations.isEmpty()
+                        ? ""
+                        : nullToEmpty(String.valueOf(knownDestinations.get(0).get("destination_instance")));
+        String destinationNumber = !knownDestinations.isEmpty()
+                ? nullToEmpty(String.valueOf(knownDestinations.get(0).get("destination_number")))
+                : nullToEmpty(String.valueOf(conversation.get("external_id")));
+        boolean canDispatch = !destinationInstance.isBlank() && !destinationNumber.isBlank();
+        String deliveryStatus = canDispatch ? "pending" : "failed";
+        String deliveryError = canDispatch
+                ? null
+                : destinationInstance.isBlank()
+                        ? "No Evolution instance was found for this conversation."
+                        : "No recipient was found for this conversation.";
+        UUID outboxId = jdbc.queryForObject("""
+                INSERT INTO evolution_outbox (
+                    message_id, conversation_id, organization_id, delivery_key,
+                    destination_instance, destination_number, payload_text, status, last_error
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+                """, UUID.class, messageId, conversationId, organizationId,
+                deliveryKey, destinationInstance, destinationNumber, content, deliveryStatus, deliveryError);
+        return Map.of("id", messageId, "outboxId", outboxId,
+                "status", deliveryStatus, "duplicate", false);
     }
 
     @PatchMapping("/organizations/{organizationId}/conversations/{conversationId}/status")
@@ -341,6 +413,10 @@ public class PlatformController {
                         lease_token = NULL, lease_until = NULL, dispatch_started_at = NULL,
                         updated_at = now()
                     WHERE conversation_id = ?
+                      AND EXISTS (
+                          SELECT 1 FROM messages m
+                          WHERE m.id = evolution_outbox.message_id AND m.role = 'assistant'
+                      )
                       AND (status = 'pending'
                            OR (status = 'sending' AND dispatch_started_at IS NULL))
                     """, conversationId);
@@ -580,13 +656,17 @@ public class PlatformController {
         requireWorkerKey(suppliedKey);
         String error = safeOutboxError(request.error());
         boolean permanentFailure = isPermanentOutboxError(error);
-        List<UUID> conversationIds = jdbc.query("""
-                SELECT conversation_id FROM evolution_outbox WHERE id = ?
-                """, (result, row) -> result.getObject("conversation_id", UUID.class), outboxId);
-        if (conversationIds.isEmpty()) {
+        List<Map<String, Object>> outboxRows = jdbc.queryForList("""
+                SELECT o.conversation_id, m.role
+                FROM evolution_outbox o
+                JOIN messages m ON m.id = o.message_id
+                WHERE o.id = ?
+                """, outboxId);
+        if (outboxRows.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Outbox lease is no longer active.");
         }
-        UUID conversationId = conversationIds.get(0);
+        UUID conversationId = (UUID) outboxRows.get(0).get("conversation_id");
+        boolean agentMessage = "agent".equals(outboxRows.get(0).get("role"));
         List<Boolean> takeoverValues = jdbc.query("""
                 SELECT human_takeover FROM conversations WHERE id = ? FOR UPDATE
                 """, (result, row) -> result.getBoolean("human_takeover"), conversationId);
@@ -606,7 +686,8 @@ public class PlatformController {
                   AND lease_token::text = ? AND dispatch_started_at IS NOT NULL
                 RETURNING status
                 """, (result, row) -> result.getString("status"),
-                Boolean.TRUE.equals(takeoverValues.get(0)), permanentFailure, error, outboxId, conversationId, request.leaseToken());
+                Boolean.TRUE.equals(takeoverValues.get(0)) && !agentMessage,
+                permanentFailure, error, outboxId, conversationId, request.leaseToken());
         if (statuses.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Outbox lease is no longer active.");
         }
@@ -620,12 +701,16 @@ public class PlatformController {
             @PathVariable UUID outboxId,
             @RequestBody OutboxResultRequest request) {
         requireWorkerKey(suppliedKey);
-        List<UUID> conversationIds = jdbc.query("""
-                SELECT conversation_id FROM evolution_outbox WHERE id = ?
-                """, (result, row) -> result.getObject("conversation_id", UUID.class), outboxId);
-        if (conversationIds.isEmpty()) return Map.of("authorized", false);
+        List<Map<String, Object>> outboxRows = jdbc.queryForList("""
+                SELECT o.conversation_id, m.role
+                FROM evolution_outbox o
+                JOIN messages m ON m.id = o.message_id
+                WHERE o.id = ?
+                """, outboxId);
+        if (outboxRows.isEmpty()) return Map.of("authorized", false);
 
-        UUID conversationId = conversationIds.get(0);
+        UUID conversationId = (UUID) outboxRows.get(0).get("conversation_id");
+        boolean agentMessage = "agent".equals(outboxRows.get(0).get("role"));
         List<Boolean> takeoverValues = jdbc.query("""
                 SELECT human_takeover FROM conversations WHERE id = ? FOR UPDATE
                 """, (result, row) -> result.getBoolean("human_takeover"), conversationId);
@@ -647,7 +732,7 @@ public class PlatformController {
         if (delivery.get("dispatch_started_at") != null) {
             return Map.of("authorized", true);
         }
-        if (Boolean.TRUE.equals(takeoverValues.get(0))) {
+        if (Boolean.TRUE.equals(takeoverValues.get(0)) && !agentMessage) {
             return Map.of("authorized", false);
         }
 
@@ -681,7 +766,8 @@ public class PlatformController {
                     SELECT o.id
                     FROM evolution_outbox o
                     JOIN conversations c ON c.id = o.conversation_id
-                    WHERE c.human_takeover = FALSE
+                    JOIN messages m ON m.id = o.message_id
+                    WHERE (c.human_takeover = FALSE OR m.role = 'agent')
                       AND o.attempts < 5
                       AND ((o.status = 'pending' AND o.next_attempt_at <= now())
                            OR (o.status = 'sending' AND o.lease_until <= now()))
@@ -824,6 +910,18 @@ public class PlatformController {
         return error != null
                 && error.matches("(?is).*\\bHTTP\\s+(400|401|403|404)\\b.*");
     }
+
+    private static Map<String, Object> existingAgentReply(Map<String, Object> row) {
+        Map<String, Object> result = new java.util.HashMap<>();
+        result.put("id", row.get("message_id"));
+        result.put("duplicate", true);
+        if (row.get("outbox_id") != null) {
+            result.put("outboxId", row.get("outbox_id"));
+            result.put("status", row.get("status"));
+        }
+        return result;
+    }
+
     private static String safeOutboxError(String value) {
         if (value == null || value.isBlank()) return "Evolution delivery failed.";
         String sanitized = value.trim()

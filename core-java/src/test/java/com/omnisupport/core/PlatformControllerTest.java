@@ -130,9 +130,10 @@ class PlatformControllerTest {
                 .thenReturn(List.of("agent"));
         when(jdbc.queryForList(contains("FOR UPDATE"), any(Object[].class)))
                 .thenReturn(List.of(Map.of("id", UUID.randomUUID(), "organization_id", organizationId,
-                        "external_id", "15551234567", "human_takeover", false)));
-        when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(UUID.class),
-                any(Object[].class))).thenReturn(messageId);
+                        "external_id", "15551234567", "channel", "web", "human_takeover", false)));
+        when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(messageId));
         when(jdbc.update(anyString(), any(Object[].class))).thenReturn(1);
 
         Map<String, Object> result = controller.sendAgentMessage(organizationId, UUID.randomUUID(),
@@ -140,6 +141,115 @@ class PlatformControllerTest {
 
         assertEquals(messageId, result.get("id"));
         verify(jdbc).update(contains("dispatch_started_at IS NULL"), any(Object[].class));
+    }
+
+    @Test
+    void agentReplyCreatesDurableOutboxAndPreservesHumanTakeover() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.<String>query(contains("SELECT role"),
+                ArgumentMatchers.<RowMapper<String>>any(), any(Object[].class)))
+                .thenReturn(List.of("agent"));
+        when(jdbc.queryForList(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(List.of(Map.of(
+                        "id", conversationId,
+                        "organization_id", organizationId,
+                        "external_id", "112755893895354@lid",
+                        "channel", "whatsapp",
+                        "human_takeover", false)));
+        when(jdbc.queryForList(contains("WHERE m.delivery_key = ? AND m.conversation_id = ?"),
+                any(Object[].class))).thenReturn(List.of());
+        when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(messageId));
+        when(jdbc.queryForList(contains("source_instance FROM messages"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("source_instance", "evolution-main")));
+        when(jdbc.queryForList(contains("SELECT destination_instance, destination_number"),
+                any(Object[].class))).thenReturn(List.of(Map.of(
+                        "destination_instance", "evolution-main",
+                        "destination_number", "15551234567")));
+        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+
+        Map<String, Object> result = controller.sendAgentMessage(organizationId, conversationId,
+                jwt("agent@example.com"), new PlatformController.ReplyRequest("A reply", "request-1", null, null));
+
+        assertEquals(messageId, result.get("id"));
+        assertEquals(outboxId, result.get("outboxId"));
+        assertEquals("pending", result.get("status"));
+        verify(jdbc).update(contains("SET human_takeover = TRUE"), any(Object[].class));
+        verify(jdbc).update(contains("m.role = 'assistant'"), any(Object[].class));
+        ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
+        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        assertEquals("agent:request-1", outboxArguments.getValue()[3]);
+        assertEquals("evolution-main", outboxArguments.getValue()[4]);
+        assertEquals("15551234567", outboxArguments.getValue()[5]);
+        assertEquals("pending", outboxArguments.getValue()[7]);
+    }
+
+    @Test
+    void duplicateAgentSubmissionReturnsExistingOutboxWithoutCreatingAnotherMessage() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.<String>query(contains("SELECT role"),
+                ArgumentMatchers.<RowMapper<String>>any(), any(Object[].class)))
+                .thenReturn(List.of("agent"));
+        when(jdbc.queryForList(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("id", conversationId, "organization_id", organizationId,
+                        "external_id", "15551234567", "channel", "whatsapp", "human_takeover", true)));
+        when(jdbc.queryForList(contains("WHERE m.delivery_key = ? AND m.conversation_id = ?"),
+                any(Object[].class))).thenReturn(List.of(Map.of(
+                        "message_id", messageId, "outbox_id", outboxId, "status", "pending")));
+
+        Map<String, Object> result = controller.sendAgentMessage(organizationId, conversationId,
+                jwt("agent@example.com"), new PlatformController.ReplyRequest("Retry", "request-1", null, null));
+
+        assertEquals(messageId, result.get("id"));
+        assertEquals(outboxId, result.get("outboxId"));
+        assertEquals(true, result.get("duplicate"));
+        verify(jdbc, never()).update(contains("SET human_takeover = TRUE"), any(Object[].class));
+        verify(jdbc, never()).query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
+    }
+
+    @Test
+    void agentReplyIsRetainedWithFailedOutboxWhenNoEvolutionInstanceIsKnown() {
+        UUID conversationId = UUID.randomUUID();
+        UUID messageId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.<String>query(contains("SELECT role"),
+                ArgumentMatchers.<RowMapper<String>>any(), any(Object[].class)))
+                .thenReturn(List.of("agent"));
+        when(jdbc.queryForList(contains("FOR UPDATE"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("id", conversationId, "organization_id", organizationId,
+                        "external_id", "15551234567", "channel", "whatsapp", "human_takeover", false)));
+        when(jdbc.queryForList(contains("WHERE m.delivery_key = ? AND m.conversation_id = ?"),
+                any(Object[].class))).thenReturn(List.of());
+        when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
+                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
+                .thenReturn(List.of(messageId));
+        when(jdbc.queryForList(contains("source_instance FROM messages"), any(Object[].class)))
+                .thenReturn(List.of());
+        when(jdbc.queryForList(contains("SELECT destination_instance, destination_number"),
+                any(Object[].class))).thenReturn(List.of());
+        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+
+        Map<String, Object> result = controller.sendAgentMessage(organizationId, conversationId,
+                jwt("agent@example.com"), new PlatformController.ReplyRequest("Saved reply", "request-no-instance",
+                        null, null));
+
+        assertEquals(messageId, result.get("id"));
+        assertEquals(outboxId, result.get("outboxId"));
+        assertEquals("failed", result.get("status"));
+        ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
+        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
+                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        assertEquals("", outboxArguments.getValue()[4]);
+        assertEquals("failed", outboxArguments.getValue()[7]);
     }
 
     @Test
@@ -300,7 +410,8 @@ class PlatformControllerTest {
         assertEquals(outboxId, result.get("id"));
         verify(jdbc).update(contains("attempts >= 5"));
         verify(jdbc).queryForList(contains("FOR UPDATE OF c SKIP LOCKED"), any(Object[].class));
-        verify(jdbc).queryForList(contains("c.human_takeover = FALSE"), any(Object[].class));
+        verify(jdbc).queryForList(contains("c.human_takeover = FALSE OR m.role = 'agent'"),
+                any(Object[].class));
         verify(jdbc).queryForList(contains("o.status = 'sending' AND o.lease_until <= now()"), any(Object[].class));
     }
 
@@ -322,6 +433,53 @@ class PlatformControllerTest {
         verify(jdbc).query(contains("FOR UPDATE"), ArgumentMatchers.<RowMapper<Boolean>>any(),
                 any(Object[].class));
         verify(jdbc).update(contains("lease_until > now()"), any(Object[].class));
+    }
+
+    @Test
+    void beginDispatchAllowsAgentMessageWhileHumanTakeoverIsActive() {
+        UUID conversationId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        Map<String, Object> delivery = new HashMap<>();
+        delivery.put("status", "sending");
+        delivery.put("lease_active", true);
+        delivery.put("dispatch_started_at", null);
+        when(jdbc.queryForList(contains("SELECT o.conversation_id, m.role"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("conversation_id", conversationId, "role", "agent")));
+        when(jdbc.<Boolean>query(contains("SELECT human_takeover"),
+                ArgumentMatchers.<RowMapper<Boolean>>any(), any(Object[].class)))
+                .thenReturn(List.of(true));
+        when(jdbc.queryForList(contains("lease_until > now()"), any(Object[].class)))
+                .thenReturn(List.of(delivery));
+        when(jdbc.update(contains("SET dispatch_started_at = now()"), any(Object[].class))).thenReturn(1);
+
+        Map<String, Object> result = controller.beginOutboxDispatch("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", null));
+
+        assertEquals(true, result.get("authorized"));
+        verify(jdbc).update(contains("SET dispatch_started_at = now()"), any(Object[].class));
+    }
+
+    @Test
+    void failedAgentDeliveryRemainsRetryableDuringHumanTakeover() {
+        UUID conversationId = UUID.randomUUID();
+        UUID outboxId = UUID.randomUUID();
+        when(jdbc.queryForList(contains("SELECT o.conversation_id, m.role"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("conversation_id", conversationId, "role", "agent")));
+        when(jdbc.<Boolean>query(contains("SELECT human_takeover"),
+                ArgumentMatchers.<RowMapper<Boolean>>any(), any(Object[].class)))
+                .thenReturn(List.of(true));
+        when(jdbc.<String>query(contains("UPDATE evolution_outbox"),
+                ArgumentMatchers.<RowMapper<String>>any(), any(Object[].class)))
+                .thenReturn(List.of("pending"));
+
+        Map<String, String> result = controller.markOutboxFailed("worker-key", outboxId,
+                new PlatformController.OutboxResultRequest("lease-1", "Evolution returned HTTP 503."));
+
+        assertEquals("pending", result.get("status"));
+        ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
+        verify(jdbc).query(contains("UPDATE evolution_outbox"),
+                ArgumentMatchers.<RowMapper<String>>any(), outboxArguments.capture());
+        assertEquals(false, outboxArguments.getValue()[0]);
     }
 
     @Test
@@ -350,9 +508,8 @@ class PlatformControllerTest {
         assertEquals(false, result.get("authorized"));
 
         resetDispatchMocks();
-        when(jdbc.<UUID>query(contains("SELECT conversation_id"),
-                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
-                .thenReturn(List.of(conversationId));
+        when(jdbc.queryForList(contains("SELECT o.conversation_id, m.role"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("conversation_id", conversationId, "role", "assistant")));
         when(jdbc.<Boolean>query(contains("SELECT human_takeover"),
                 ArgumentMatchers.<RowMapper<Boolean>>any(), any(Object[].class)))
                 .thenReturn(List.of(false));
@@ -440,9 +597,8 @@ class PlatformControllerTest {
     }
 
     private void stubDispatchLookup(UUID conversationId, boolean humanTakeover, Map<String, Object> delivery) {
-        when(jdbc.<UUID>query(contains("SELECT conversation_id"),
-                ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
-                .thenReturn(List.of(conversationId));
+        when(jdbc.queryForList(contains("SELECT o.conversation_id, m.role"), any(Object[].class)))
+                .thenReturn(List.of(Map.of("conversation_id", conversationId, "role", "assistant")));
         when(jdbc.<Boolean>query(contains("SELECT human_takeover"),
                 ArgumentMatchers.<RowMapper<Boolean>>any(), any(Object[].class)))
                 .thenReturn(List.of(humanTakeover));
