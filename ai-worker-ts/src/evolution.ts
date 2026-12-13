@@ -1,5 +1,7 @@
 ﻿import { timingSafeEqual } from "node:crypto";
 
+import { performance } from "node:perf_hooks";
+
 export type EvolutionInstanceConfig = {
   organizationId: string;
   instanceName: string;
@@ -255,11 +257,33 @@ function isLidJid(value: string): boolean {
 export async function sendEvolutionText(
   config: EvolutionInstanceConfig,
   recipientId: string,
-  text: string
+  text: string,
+  outboxId?: string
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const recipient = normalizeEvolutionRecipient(recipientId);
+  const startedAt = new Date().toISOString();
+  const startedMonotonicAt = performance.now();
   if (!recipient) {
+    if (outboxId) {
+      console.info(JSON.stringify({
+        event: "outbox.evolution_response",
+        outboxId,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Math.round(performance.now() - startedMonotonicAt),
+        httpStatus: null,
+        ok: false
+      }));
+    }
     return { ok: false, error: "Evolution recipient identifier is invalid." };
+  }
+
+  if (outboxId) {
+    console.info(JSON.stringify({
+      event: "outbox.evolution_request_started",
+      outboxId,
+      startedAt
+    }));
   }
 
   const controller = new AbortController();
@@ -279,13 +303,46 @@ export async function sendEvolutionText(
     );
     if (!response.ok) {
       const errorBody = await response.text();
+      if (outboxId) {
+        console.info(JSON.stringify({
+          event: "outbox.evolution_response",
+          outboxId,
+          startedAt,
+          completedAt: new Date().toISOString(),
+          durationMs: Math.round(performance.now() - startedMonotonicAt),
+          httpStatus: response.status,
+          ok: false
+        }));
+      }
       return {
         ok: false,
         error: `Evolution returned HTTP ${response.status}: ${errorBody.slice(0, 1000)}`
       };
     }
+    if (outboxId) {
+      console.info(JSON.stringify({
+        event: "outbox.evolution_response",
+        outboxId,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Math.round(performance.now() - startedMonotonicAt),
+        httpStatus: response.status,
+        ok: true
+      }));
+    }
     return { ok: true };
   } catch {
+    if (outboxId) {
+      console.info(JSON.stringify({
+        event: "outbox.evolution_response",
+        outboxId,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        durationMs: Math.round(performance.now() - startedMonotonicAt),
+        httpStatus: null,
+        ok: false
+      }));
+    }
     return { ok: false, error: "Evolution connection failed or timed out." };
   } finally {
     clearTimeout(timeout);

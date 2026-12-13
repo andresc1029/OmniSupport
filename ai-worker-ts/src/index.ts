@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import express, { type Request, type Response } from "express";
 import { Inngest } from "inngest";
 import { serve } from "inngest/express";
+import { performance } from "node:perf_hooks";
 import {
   loadEvolutionInstances,
   isEvolutionWebhookAuthorized,
@@ -13,6 +14,7 @@ import {
   type EvolutionInstanceConfig
 } from "./evolution.js";
 import { drainOutbox } from "./outbox.js";
+import { createOutboxWakeHandler } from "./outbox-wake.js";
 
 type InboundPayload = {
   organizationId: string;
@@ -35,6 +37,34 @@ const backendUrl = (process.env.CORE_API_URL ?? "http://localhost:8080").replace
 const workerApiKey = process.env.WORKER_API_KEY ?? "";
 const webhookSecret = process.env.WEBHOOK_SECRET ?? "";
 const inngestDevServerUrl = process.env.INNGEST_DEV_SERVER_URL;
+
+type OutboxTimingStart = {
+  startedAt: string;
+  monotonicStartedAt: number;
+};
+
+function startOutboxTiming(): OutboxTimingStart {
+  return {
+    startedAt: new Date().toISOString(),
+    monotonicStartedAt: performance.now()
+  };
+}
+
+function logOutboxTiming(
+  event: string,
+  outboxId: string,
+  timing: OutboxTimingStart,
+  details: Record<string, unknown> = {}
+): void {
+  console.info(JSON.stringify({
+    event: `outbox.${event}`,
+    outboxId,
+    startedAt: timing.startedAt,
+    completedAt: new Date().toISOString(),
+    durationMs: Math.round(performance.now() - timing.monotonicStartedAt),
+    ...details
+  }));
+}
 
 const inngest = new Inngest({
   id: "omnisupport-ai-worker",
@@ -215,11 +245,15 @@ const processEvolutionOutbox = inngest.createFunction(
   {
     id: "process-evolution-outbox",
     retries: 0,
-    triggers: [{ cron: "* * * * *" }]
+    triggers: [
+      { event: "omnisupport/outbox.ready" },
+      { cron: "* * * * *" }
+    ]
   },
   async ({ step }) => {
     return drainOutbox({
       claim: async (index) => {
+        const timing = startOutboxTiming();
         const result = await step.run(`claim-outbox-${index}`, () =>
           backendRequest<{
             claimed: boolean;
@@ -228,29 +262,55 @@ const processEvolutionOutbox = inngest.createFunction(
             destination_number: string;
             payload_text: string;
             lease_token: string;
+            created_at: string;
+            created_to_claim_ms: number;
           }>("/api/internal/outbox/claim", {})
         );
 
+        if (result.claimed) {
+          logOutboxTiming("claimed", result.id, timing, {
+            createdAt: result.created_at,
+            createdToClaimMs: result.created_to_claim_ms
+          });
+        }
         return result.claimed ? result : null;
       },
 
       authorize: async (delivery, index) => {
-        const result = await step.run(`authorize-outbox-${index}`, () =>
-          backendRequest<{ authorized: boolean }>(
-            `/api/internal/outbox/${delivery.id}/begin-dispatch`,
-            { leaseToken: delivery.lease_token }
-          )
-        );
-
-        return result.authorized;
+        const timing = startOutboxTiming();
+        try {
+          const result = await step.run(`authorize-outbox-${index}`, () =>
+            backendRequest<{ authorized: boolean }>(
+              `/api/internal/outbox/${delivery.id}/begin-dispatch`,
+              { leaseToken: delivery.lease_token }
+            )
+          );
+          logOutboxTiming("authorization", delivery.id, timing, {
+            authorized: result.authorized
+          });
+          return result.authorized;
+        } catch (error) {
+          logOutboxTiming("authorization", delivery.id, timing, {
+            authorized: false,
+            error: error instanceof Error ? error.name : "UnknownError"
+          });
+          throw error;
+        }
       },
 
       send: async (delivery, index) => {
+        const timing = startOutboxTiming();
+        console.info(JSON.stringify({
+          event: "outbox.evolution_send_started",
+          outboxId: delivery.id,
+          startedAt: timing.startedAt
+        }));
         let instances: EvolutionInstanceConfig[];
 
         try {
           instances = loadEvolutionInstances();
         } catch {
+          logOutboxTiming("send_step_completed", delivery.id, timing, { ok: false });
           return { ok: false, error: "Evolution configuration is invalid." };
         }
 
@@ -259,24 +319,46 @@ const processEvolutionOutbox = inngest.createFunction(
         );
 
         if (!config) {
+          logOutboxTiming("send_step_completed", delivery.id, timing, { ok: false });
           return { ok: false, error: "Evolution instance is not configured." };
         }
 
-        return step.run(`send-outbox-${index}`, () =>
-          sendEvolutionText(
-            config,
-            delivery.destination_number,
-            delivery.payload_text
-          )
-        );
+        try {
+          const result = await step.run(`send-outbox-${index}`, () =>
+            sendEvolutionText(
+              config,
+              delivery.destination_number,
+              delivery.payload_text,
+              delivery.id
+            )
+          );
+          logOutboxTiming("send_step_completed", delivery.id, timing, { ok: result.ok });
+          return result;
+        } catch (error) {
+          logOutboxTiming("send_step_completed", delivery.id, timing, {
+            ok: false,
+            error: error instanceof Error ? error.name : "UnknownError"
+          });
+          throw error;
+        }
       },
 
       confirm: async (delivery, index) => {
-        await step.run(`confirm-outbox-${index}`, () =>
-          backendRequest(`/api/internal/outbox/${delivery.id}/delivered`, {
-            leaseToken: delivery.lease_token
-          })
-        );
+        const timing = startOutboxTiming();
+        try {
+          await step.run(`confirm-outbox-${index}`, () =>
+            backendRequest(`/api/internal/outbox/${delivery.id}/delivered`, {
+              leaseToken: delivery.lease_token
+            })
+          );
+          logOutboxTiming("confirmation", delivery.id, timing, { confirmed: true });
+        } catch (error) {
+          logOutboxTiming("confirmation", delivery.id, timing, {
+            confirmed: false,
+            error: error instanceof Error ? error.name : "UnknownError"
+          });
+          throw error;
+        }
       },
 
       fail: async (delivery, error, index) => {
@@ -303,6 +385,14 @@ app.use(
 app.get("/health", (_request: Request, response: Response) => {
   response.json({ status: "ok" });
 });
+
+app.post(
+  "/internal/outbox/wake",
+  createOutboxWakeHandler(
+    (suppliedKey) => hasSecret(suppliedKey, workerApiKey),
+    (event) => inngest.send(event)
+  )
+);
 
 app.post("/webhooks/inbound", async (request: Request, response: Response) => {
   if (!hasSecret(request.header("x-webhook-secret"), webhookSecret)) {

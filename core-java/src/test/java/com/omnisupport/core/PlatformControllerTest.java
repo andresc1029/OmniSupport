@@ -2,6 +2,7 @@ package com.omnisupport.core;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -30,7 +31,8 @@ import static org.mockito.Mockito.when;
 class PlatformControllerTest {
 
     private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
-    private final PlatformController controller = new PlatformController(jdbc, "worker-key");
+    private final ApplicationEventPublisher eventPublisher = mock(ApplicationEventPublisher.class);
+    private final PlatformController controller = new PlatformController(jdbc, "worker-key", eventPublisher);
     private final UUID organizationId = UUID.randomUUID();
     private final UUID userId = UUID.randomUUID();
 
@@ -169,8 +171,8 @@ class PlatformControllerTest {
                 any(Object[].class))).thenReturn(List.of(Map.of(
                         "destination_instance", "evolution-main",
                         "destination_number", "15551234567")));
-        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+        when(jdbc.queryForMap(contains("INSERT INTO evolution_outbox"), any(Object[].class)))
+                .thenReturn(Map.of("id", outboxId, "status", "pending", "created_at", "2026-12-13T21:00:00Z"));
 
         Map<String, Object> result = controller.sendAgentMessage(organizationId, conversationId,
                 jwt("agent@example.com"), new PlatformController.ReplyRequest("A reply", "request-1", null, null));
@@ -181,8 +183,8 @@ class PlatformControllerTest {
         verify(jdbc).update(contains("SET human_takeover = TRUE"), any(Object[].class));
         verify(jdbc).update(contains("m.role = 'assistant'"), any(Object[].class));
         ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
-        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        verify(jdbc).queryForMap(contains("INSERT INTO evolution_outbox"), outboxArguments.capture());
+        verify(eventPublisher).publishEvent(ArgumentMatchers.any(OutboxCreatedEvent.class));
         assertEquals("agent:request-1", outboxArguments.getValue()[3]);
         assertEquals("evolution-main", outboxArguments.getValue()[4]);
         assertEquals("15551234567", outboxArguments.getValue()[5]);
@@ -210,6 +212,7 @@ class PlatformControllerTest {
         assertEquals(messageId, result.get("id"));
         assertEquals(outboxId, result.get("outboxId"));
         assertEquals(true, result.get("duplicate"));
+        verify(eventPublisher, never()).publishEvent(ArgumentMatchers.any(OutboxCreatedEvent.class));
         verify(jdbc, never()).update(contains("SET human_takeover = TRUE"), any(Object[].class));
         verify(jdbc, never()).query(contains("INSERT INTO messages (conversation_id"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
@@ -235,8 +238,8 @@ class PlatformControllerTest {
                 .thenReturn(List.of());
         when(jdbc.queryForList(contains("SELECT destination_instance, destination_number"),
                 any(Object[].class))).thenReturn(List.of());
-        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+        when(jdbc.queryForMap(contains("INSERT INTO evolution_outbox"), any(Object[].class)))
+                .thenReturn(Map.of("id", outboxId, "status", "failed", "created_at", "2026-12-13T21:00:00Z"));
 
         Map<String, Object> result = controller.sendAgentMessage(organizationId, conversationId,
                 jwt("agent@example.com"), new PlatformController.ReplyRequest("Saved reply", "request-no-instance",
@@ -246,8 +249,7 @@ class PlatformControllerTest {
         assertEquals(outboxId, result.get("outboxId"));
         assertEquals("failed", result.get("status"));
         ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
-        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        verify(jdbc).queryForMap(contains("INSERT INTO evolution_outbox"), outboxArguments.capture());
         assertEquals("", outboxArguments.getValue()[4]);
         assertEquals("failed", outboxArguments.getValue()[7]);
     }
@@ -325,6 +327,7 @@ class PlatformControllerTest {
         assertEquals(messageId, result.get("id"));
         assertEquals(outboxId, result.get("outboxId"));
         assertEquals(true, result.get("duplicate"));
+        verify(eventPublisher, never()).publishEvent(ArgumentMatchers.any(OutboxCreatedEvent.class));
         verify(jdbc, never()).query(contains("INSERT INTO messages"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
     }
@@ -343,8 +346,8 @@ class PlatformControllerTest {
         when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
                 .thenReturn(List.of(messageId));
-        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+        when(jdbc.queryForMap(contains("INSERT INTO evolution_outbox"), any(Object[].class)))
+                .thenReturn(Map.of("id", outboxId, "status", "pending", "created_at", "2026-12-13T21:00:00Z"));
 
         Map<String, Object> result = controller.addAssistantReply("worker-key", conversationId,
                 new PlatformController.ReplyRequest("AI response", "delivery-lid", "main",
@@ -353,8 +356,8 @@ class PlatformControllerTest {
         assertEquals(outboxId, result.get("outboxId"));
         assertEquals("pending", result.get("status"));
         ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
-        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        verify(jdbc).queryForMap(contains("INSERT INTO evolution_outbox"), outboxArguments.capture());
+        verify(eventPublisher).publishEvent(ArgumentMatchers.any(OutboxCreatedEvent.class));
         assertEquals("112755893895354@lid", outboxArguments.getValue()[5]);
         assertEquals("pending", outboxArguments.getValue()[7]);
     }
@@ -373,8 +376,8 @@ class PlatformControllerTest {
         when(jdbc.<UUID>query(contains("INSERT INTO messages (conversation_id"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class)))
                 .thenReturn(List.of(messageId));
-        when(jdbc.queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), any(Object[].class))).thenReturn(outboxId);
+        when(jdbc.queryForMap(contains("INSERT INTO evolution_outbox"), any(Object[].class)))
+                .thenReturn(Map.of("id", outboxId, "status", "failed", "created_at", "2026-12-13T21:00:00Z"));
 
         Map<String, Object> result = controller.addAssistantReply("worker-key", conversationId,
                 new PlatformController.ReplyRequest("AI response", "delivery-unresolved", "main", null));
@@ -385,8 +388,7 @@ class PlatformControllerTest {
         verify(jdbc).query(contains("INSERT INTO messages (conversation_id"),
                 ArgumentMatchers.<RowMapper<UUID>>any(), any(Object[].class));
         ArgumentCaptor<Object[]> outboxArguments = ArgumentCaptor.forClass(Object[].class);
-        verify(jdbc).queryForObject(contains("INSERT INTO evolution_outbox"),
-                ArgumentMatchers.eq(UUID.class), outboxArguments.capture());
+        verify(jdbc).queryForMap(contains("INSERT INTO evolution_outbox"), outboxArguments.capture());
         assertEquals("opaque@unknown", outboxArguments.getValue()[5]);
         assertEquals("failed", outboxArguments.getValue()[7]);
         assertTrue(String.valueOf(outboxArguments.getValue()[8]).contains("without delivery"));

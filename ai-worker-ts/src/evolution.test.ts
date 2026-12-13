@@ -421,6 +421,43 @@ test("confirms a delivery after processor.send succeeds", async () => {
   assert.deepEqual(steps, ["authorize", "send"]);
 });
 
+test("concurrent duplicate outbox wakes do not send the same active lease twice", async () => {
+  const delivery: ClaimedOutbox = {
+    id: "outbox-duplicate-wake",
+    destination_instance: "main",
+    destination_number: "15551234567",
+    payload_text: "Reply",
+    lease_token: "lease-duplicate-wake"
+  };
+  let state: "pending" | "sending" | "delivered" = "pending";
+  let sends = 0;
+  const processor = {
+    claim: async () => {
+      if (state !== "pending") return null;
+      state = "sending";
+      return delivery;
+    },
+    authorize: async () => true,
+    send: async () => {
+      sends++;
+      return { ok: true };
+    },
+    confirm: async () => {
+      state = "delivered";
+    },
+    fail: async () => undefined
+  };
+
+  const processed = await Promise.all([
+    drainOutbox(processor, 1),
+    drainOutbox(processor, 1)
+  ]);
+
+  assert.equal(sends, 1);
+  assert.equal(state, "delivered");
+  assert.equal(processed.reduce((total, count) => total + count, 0), 1);
+});
+
 test("does not call Evolution when begin dispatch rejects after human takeover", async () => {
   const delivery: ClaimedOutbox = {
     id: "outbox-takeover",

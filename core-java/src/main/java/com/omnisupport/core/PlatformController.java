@@ -1,6 +1,9 @@
 package com.omnisupport.core;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -12,6 +15,7 @@ import org.springframework.web.server.ResponseStatusException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -22,12 +26,19 @@ import java.util.UUID;
 @RequestMapping("/api")
 public class PlatformController {
 
+    private static final Logger logger = LoggerFactory.getLogger(PlatformController.class);
+
     private final JdbcTemplate jdbc;
     private final String workerApiKey;
+    private final ApplicationEventPublisher eventPublisher;
 
-    public PlatformController(JdbcTemplate jdbc, @Value("${omnisupport.worker.api-key}") String workerApiKey) {
+    public PlatformController(
+            JdbcTemplate jdbc,
+            @Value("${omnisupport.worker.api-key}") String workerApiKey,
+            ApplicationEventPublisher eventPublisher) {
         this.jdbc = jdbc;
         this.workerApiKey = workerApiKey;
+        this.eventPublisher = eventPublisher;
     }
 
     @GetMapping("/organizations")
@@ -355,14 +366,18 @@ public class PlatformController {
                 : destinationInstance.isBlank()
                         ? "No Evolution instance was found for this conversation."
                         : "No recipient was found for this conversation.";
-        UUID outboxId = jdbc.queryForObject("""
+        Map<String, Object> outbox = jdbc.queryForMap("""
                 INSERT INTO evolution_outbox (
                     message_id, conversation_id, organization_id, delivery_key,
                     destination_instance, destination_number, payload_text, status, last_error
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-                """, UUID.class, messageId, conversationId, organizationId,
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id, status, created_at::text AS created_at
+                """, messageId, conversationId, organizationId,
                 deliveryKey, destinationInstance, destinationNumber, content, deliveryStatus, deliveryError);
+        UUID outboxId = (UUID) outbox.get("id");
+        eventPublisher.publishEvent(new OutboxCreatedEvent(
+                outboxId, String.valueOf(outbox.get("status")), String.valueOf(outbox.get("created_at"))));
         return Map.of("id", messageId, "outboxId", outboxId,
                 "status", deliveryStatus, "duplicate", false);
     }
@@ -598,14 +613,18 @@ public class PlatformController {
                 : !hasDestination
                         ? "No valid Evolution recipient was resolved; AI reply was saved without delivery."
                         : "No Evolution instance was configured; AI reply was saved without delivery.";
-        UUID outboxId = jdbc.queryForObject("""
+        Map<String, Object> outbox = jdbc.queryForMap("""
                 INSERT INTO evolution_outbox (
                     message_id, conversation_id, organization_id, delivery_key,
                     destination_instance, destination_number, payload_text, status, last_error
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-                """, UUID.class, messageId, conversationId, conversation.get("organization_id"),
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id, status, created_at::text AS created_at
+                """, messageId, conversationId, conversation.get("organization_id"),
                 deliveryKey.trim(), destinationInstance, destinationNumber, content, deliveryStatus, deliveryError);
+        UUID outboxId = (UUID) outbox.get("id");
+        eventPublisher.publishEvent(new OutboxCreatedEvent(
+                outboxId, String.valueOf(outbox.get("status")), String.valueOf(outbox.get("created_at"))));
         return Map.of("id", messageId, "outboxId", outboxId, "status", deliveryStatus, "duplicate", false);
     }
 
@@ -633,18 +652,20 @@ public class PlatformController {
             @PathVariable UUID outboxId,
             @RequestBody OutboxResultRequest request) {
         requireWorkerKey(suppliedKey);
-        List<String> statuses = jdbc.query("""
+        List<Map<String, Object>> deliveries = jdbc.queryForList("""
                 UPDATE evolution_outbox
                 SET status = 'delivered', delivered_at = now(), last_error = NULL,
                     lease_token = NULL, lease_until = NULL, updated_at = now()
                 WHERE id = ? AND status = 'sending'
                   AND lease_token::text = ? AND dispatch_started_at IS NOT NULL
-                RETURNING status
-                """, (result, row) -> result.getString("status"), outboxId, request.leaseToken());
-        if (statuses.isEmpty()) {
+                RETURNING status, delivered_at::text AS delivered_at
+                """, outboxId, request.leaseToken());
+        if (deliveries.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Outbox lease is no longer active.");
         }
-        return Map.of("status", statuses.get(0));
+        Map<String, Object> delivery = deliveries.get(0);
+        logger.info("outbox.confirmed outboxId={} confirmedAt={}", outboxId, delivery.get("delivered_at"));
+        return Map.of("status", String.valueOf(delivery.get("status")));
     }
 
     @PostMapping("/internal/outbox/{outboxId}/failed")
@@ -743,6 +764,7 @@ public class PlatformController {
                   AND lease_token::text = ? AND lease_until > now()
                   AND dispatch_started_at IS NULL
                 """, outboxId, conversationId, request.leaseToken());
+        logger.info("outbox.authorization outboxId={} authorized={}", outboxId, started == 1);
         return Map.of("authorized", started == 1);
     }
 
@@ -785,7 +807,9 @@ public class PlatformController {
                   AND ((o.status = 'pending' AND o.next_attempt_at <= now())
                        OR (o.status = 'sending' AND o.lease_until <= now()))
                 RETURNING o.id, o.destination_instance, o.destination_number,
-                          o.payload_text, o.lease_token
+                          o.payload_text, o.lease_token, o.created_at,
+                          EXTRACT(EPOCH FROM (clock_timestamp() - o.created_at)) * 1000
+                              AS created_to_claim_ms
                 """, leaseToken);
         if (claimed.isEmpty()) return Map.of("claimed", false);
         Map<String, Object> delivery = new java.util.HashMap<>(claimed.get(0));

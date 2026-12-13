@@ -2,6 +2,7 @@ package com.omnisupport.core;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -139,6 +140,10 @@ class HumanTakeoverDispatchPostgresTest {
                 jdbc.update("UPDATE messages SET role = 'agent' WHERE id = ?", agentOutbox);
                 jdbc.update("UPDATE conversations SET human_takeover = TRUE WHERE id = ?", agentConversation);
                 assertEquals(agentOutbox, controller.claimOutbox("worker-key").get("id"));
+                assertEquals(false, controller.claimOutbox("worker-key").get("claimed"),
+                        "a duplicate wake must not reclaim a row with an active lease");
+                assertEquals(1, jdbc.queryForObject(
+                        "SELECT attempts FROM evolution_outbox WHERE id = ?", Integer.class, agentOutbox));
                 assertEquals(true, controller.beginOutboxDispatch("worker-key", agentOutbox,
                         new PlatformController.OutboxResultRequest(
                                 jdbc.queryForObject("SELECT lease_token FROM evolution_outbox WHERE id = ?",
@@ -193,7 +198,8 @@ class HumanTakeoverDispatchPostgresTest {
 
     private static PlatformController transactionalController(
             JdbcTemplate jdbc, PlatformTransactionManager transactionManager) {
-        ProxyFactory proxyFactory = new ProxyFactory(new PlatformController(jdbc, "worker-key"));
+        ProxyFactory proxyFactory = new ProxyFactory(new PlatformController(
+                jdbc, "worker-key", org.mockito.Mockito.mock(ApplicationEventPublisher.class)));
         proxyFactory.setProxyTargetClass(true);
         proxyFactory.addAdvice(new TransactionInterceptor(
                 transactionManager, new AnnotationTransactionAttributeSource(false)));
